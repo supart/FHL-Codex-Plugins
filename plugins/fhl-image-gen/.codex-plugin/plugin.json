@@ -1,15 +1,15 @@
 {
   "name": "fhl-image-gen",
-  "version": "0.2.2",
-  "description": "在 Codex 中通过 FHL Images API 生成和编辑图像，支持多参考图、最多 10 个独立 worker，并可本地生成真实透明 PNG。v0.2.2 默认 2K，用户明确要求时可请求 4K。",
+  "version": "0.3.0",
+  "description": "在 Codex 中通过 FHL Images API 生成和编辑图像，支持自动发现并全局固定图像模型、多参考图、最多 10 个独立 worker，以及原生或绿幕处理的真实透明 PNG。",
   "author": {
     "name": "FHL Local"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "FHL Image Gen",
-    "shortDescription": "使用 FHL Images API 进行生图、图生图、批量工作流和本地透明 PNG 处理；默认 2K，明确要求时请求 4K。",
-    "longDescription": "一个面向 Codex 的本地 FHL 生图插件。v0.2.2 统一使用重复的 image 字段上传多参考图，并保持多 worker 调度、workflow-batch-edit、nail-tryon 预设、纯绿幕生成、自动抠绿、网格拆分和真实 RGBA PNG 输出；Responses 仅保留为内部诊断代码，不作为用户可切换路线。",
+    "shortDescription": "使用 FHL Images API 生图、编辑和批量处理；自动选择全局模型，并按模型生成真实透明 PNG。",
+    "longDescription": "一个面向 Codex 的 FHL 生图插件。v0.3.0 自动检索并固定用户选择的图像模型，支持 GPT Image 2.5 Flare/Sunburst 原生透明 PNG、gpt-image-2 绿幕透明兼容流程、多参考图、最多 10 个 worker、workflow-batch-edit 和断点续跑。",
     "developerName": "FHL Local",
     "category": "Productivity",
     "capabilities": ["Write"],

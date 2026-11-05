@@ -1,8 +1,8 @@
 # FHL Codex Plugins
 
-## v0.2.2 发布审核版说明
+## v0.3.0 预发布说明
 
-v0.2.2 默认使用 FHL Images API 主链路。FHL Responses 当前不可用，不作为用户可切换路线；如果 Images API 失败，插件继续按 Images API 重试。
+v0.3.0 延续 v0.2.2 的 FHL Images API 主链路和原有安装、更新、普通生图方式。新增自动模型发现、全局模型固定和按模型分流的透明 PNG 工作流。
 
 当前规则固定为：
 
@@ -25,11 +25,38 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --edit --image "C:\path\
 
 给 Codex 用的 FHL 插件 marketplace。
 
-当前提供插件：`fhl-image-gen`（v0.2.2）
+当前提供插件：`fhl-image-gen`（v0.3.0 预发布版）
+
+## 固定图像模型
+
+首次配置 API 后，v0.3.0 会自动调用 FHL `/v1/models`，筛选名称中包含 image、dall 或 imagen 的模型，并在 Codex 对话中给出中文说明。新用户必须选择一个模型后才能开始普通生图；选择结果写入本机全局配置，后续任务不会静默切换。已有 v0.2.2 配置自动保留 `gpt-image-2`，不打断原有使用方式。
+
+| 模型 | 定位 | 透明图层 |
+| --- | --- | --- |
+| `gpt-image-2.5-flare` | 速度优先，适合批量生成和高吞吐任务 | 原生透明 PNG |
+| `gpt-image-2.5-sunburst` | 高精度，适合精细编辑和复杂细节 | 原生透明 PNG |
+| `gpt-image-2` | 延续 v2.0 使用方式，适合需要旧版稳定行为的任务 | 插件内置绿幕抠图 |
+
+```powershell
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --list-image-models
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --set-image-model "gpt-image-2.5-flare"
+```
+
+模型列表只代表服务商声明可见。模型选择会再次校验目录；若目标模型不存在，插件保留原固定模型。后续可以直接在聊天中说“切换到 Flare”“切换到 Sunburst”或“切回 2.0”，Codex 会更新全局固定模型。
 
 ## 透明 PNG 工作流
 
-FHL 当前返回的图片不保证原生 Alpha。v0.2.2 使用纯绿幕提示词生成源图，再由插件内置的 Pillow + NumPy 处理器只移除边缘连通绿幕，输出真正带 Alpha 通道的 PNG。
+v0.3.0 的 `--transparent` 会按当前固定模型自动分流：
+
+- Flare 和 Sunburst 直接发送 `background="transparent"`、`output_format="png"`、`response_format="b64_json"`，并检查原始 PNG 是否包含真实 Alpha、透明像素和可见主体像素。
+- `gpt-image-2` 自动使用 v2.0 绿幕规则：先生成纯绿幕源图，再由插件内置的 Pillow + NumPy 处理器移除边缘连通绿幕。
+- 普通生图不会附加透明参数；绘制棋盘格、马赛克或没有透明像素的 PNG 不会被判定为透明成功。
+
+```powershell
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --prompt "一个孤立的红色苹果，完整主体" --transparent --aspect 1:1
+```
+
+绿幕处理与诊断命令：
 
 ```powershell
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --doctor
@@ -39,7 +66,13 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --split-green-grid --ima
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --green-screen-batch --batch "tasks.json" --output-dir "C:\output"
 ```
 
-绿幕功能会输出原始绿幕图、透明 PNG、预览图、质量报告、失败重试记录和 SHA-256。缺少 Codex Python、Pillow 或 NumPy 时，`--doctor` 会报告环境问题；原有普通生图功能仍可使用。
+内部透明实测入口：
+
+```powershell
+.\plugins\fhl-image-gen\scripts\transparent-alpha-test.ps1 -Prompt "一个孤立的红色苹果，完整主体"
+```
+
+绿幕功能会输出原始绿幕图、透明 PNG、预览图、质量报告、失败重试记录和 SHA-256。Flare 与 Sunburst 已在 FHL 代理链路实测返回真实 RGBA PNG；官方透明参数说明见 [OpenAI Image prompting](https://developers.openai.com/api/docs/guides/image-prompting#create-a-transparent-product-cutout)。
 
 ## 快速开始
 
@@ -125,14 +158,14 @@ Windows PowerShell：
 
 ```powershell
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --set-key "<你的FHL_API_KEY>"
-node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --get-config
+# 命令会自动检索模型并要求在聊天中选择一个全局固定模型
 ```
 
 macOS / Linux / Git Bash：
 
 ```bash
 node "$HOME/plugins/fhl-image-gen/scripts/generate.mjs" --set-key "<你的FHL_API_KEY>"
-node "$HOME/plugins/fhl-image-gen/scripts/generate.mjs" --get-config
+# 命令会自动检索模型并要求在聊天中选择一个全局固定模型
 ```
 
 ### 多个 Key / 多 worker
@@ -309,7 +342,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --
 
 插件默认使用 2K 请求矩阵；用户明确要求 4K 时，可使用 `--quality 4K` 请求 4K 矩阵。仍不支持任意 `--size` 自定义。
 
-支持比例：
+2K 默认支持比例：
 
 - `1:1`
 - `3:2`
@@ -320,6 +353,24 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --
 - `9:16`
 - `2:1`
 - `1:2`
+- `7:4`
+- `4:7`
+
+4K 文生图支持全部 15 个实测比例：
+
+- `1:1`
+- `3:2`
+- `2:3`
+- `4:3`
+- `3:4`
+- `5:4`
+- `4:5`
+- `16:9`
+- `9:16`
+- `2:1`
+- `1:2`
+- `3:1`
+- `1:3`
 - `7:4`
 - `4:7`
 
@@ -350,17 +401,29 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --
 | 比例 | 尺寸 |
 | --- | --- |
 | `1:1` | `2880x2880` |
+| `3:2` | `3520x2352` |
+| `2:3` | `2352x3520` |
+| `4:3` | `3840x2880` |
+| `3:4` | `2880x3840` |
+| `5:4` | `3840x3072` |
+| `4:5` | `3072x3840` |
 | `16:9` | `3840x2160` |
 | `9:16` | `2160x3840` |
+| `2:1` | `3840x1920` |
+| `1:2` | `1920x3840` |
+| `3:1` | `3840x1280` |
+| `1:3` | `1280x3840` |
+| `7:4` | `3808x2176` |
+| `4:7` | `2176x3808` |
 
-已禁用比例：
+2K 当前仍禁用比例：
 
 - `5:4`
 - `4:5`
 - `3:1`
 - `1:3`
 
-这些比例在真实 FHL 测试中多次返回上游 `502`，因此已经在插件里禁用，不允许再用 `--size` 自定义格式绕过。
+这些比例在 2K 会被服务商归一化或曾出现不稳定，因此生产 2K 白名单继续保持 11 个稳定比例。Flare 和 Sunburst 的 4K 文生图已完成全部 15 个比例真实测试并返回有效 PNG；部分比例会被服务商归一化，不承诺请求宽高与返回宽高完全相同。
 
 ## 能力与限制
 
@@ -369,7 +432,8 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --
 - 文生图默认走 `POST https://www.fhl.mom/v1/images/generations`
 - 图生图默认走 `POST https://www.fhl.mom/v1/images/edits`
 - Responses 代码仅保留为内部诊断参考，不作为用户可切换路线
-- 图像工具模型固定为 `gpt-image-2`
+- 图像模型由用户从 `/v1/models` 返回结果中选择并固定到本机全局配置；不会在单次任务中静默切换
+- Flare 和 Sunburst 的 `--transparent` 使用原生透明参数并验证真实 Alpha；`gpt-image-2` 自动使用绿幕抠图规则
 - 默认图生图使用 FHL Images API 的图片上传方式
 - 多参考图图生图是多图上传，不是拼图
 - 10 worker 图生图并发目前只建议用于单参考图；多参考图图生图生产建议 `1..5` 张参考图并低并发运行，`6..10` 张只作为重任务/实验范围保留
@@ -399,6 +463,16 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --
 - worker 最多 10 个
 - 总并发最多 10
 - 只有存在多个独立任务时，多个 API 才会同时参与
+
+### 内部 40 并发压力诊断
+
+普通插件进程仍保持总并发上限 10。v0.3.0 的开发副本另外提供多进程压力诊断脚本，用于验证上游容量，不属于生产入口：
+
+```powershell
+.\plugins\fhl-image-gen\scripts\concurrency-smoke-test.ps1 -ConcurrencyTarget 40 -BatchConcurrency 10 -Prompt "一只钓鱼的猫"
+```
+
+脚本会按启用 worker 数自动拆分进程，把每批 stdout、stderr、PNG 和 `summary.json` 保存到 `~/Pictures/fhl-image-gen/v0.3-concurrency-smoke-20261105`；40 并发出现上游重试时，应降低生产并发，不要把该诊断档位当作稳定默认值。
 
 ## 基础排错
 
@@ -453,7 +527,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --get-config
 - marketplace 展示名：`FHL Plugins`
 - 插件标识：`fhl-image-gen@fhl-plugins`
 - 插件目录：`./plugins/fhl-image-gen`
-- 当前版本：`0.2.2`
+- 当前版本：`0.3.0`
 
 如果你只想记住两条命令，就记这两行：
 

@@ -4,14 +4,35 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import { basename, dirname, join, parse } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { inflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const API_ROOT = "https://www.fhl.mom";
 const RESPONSES_URL = `${API_ROOT}/v1/responses`;
 const IMAGES_GENERATIONS_URL = `${API_ROOT}/v1/images/generations`;
 const IMAGES_EDITS_URL = `${API_ROOT}/v1/images/edits`;
+const MODELS_URL = `${API_ROOT}/v1/models`;
 const TEXT_MODEL = "gpt-5.5";
-const IMAGE_MODEL = "gpt-image-2";
+const DEFAULT_IMAGE_MODEL = "gpt-image-2";
+let IMAGE_MODEL = DEFAULT_IMAGE_MODEL;
+const IMAGE_MODEL_DESCRIPTIONS = {
+  "gpt-image-2.5-flare": {
+    label: "Flare",
+    positioning: "速度优先、适合批量生成和高吞吐任务",
+    transparent: true,
+  },
+  "gpt-image-2.5-sunburst": {
+    label: "Sunburst",
+    positioning: "高精度、适合精细编辑和复杂细节，支持原生透明 PNG",
+    transparent: true,
+  },
+  "gpt-image-2": {
+    label: "GPT Image 2.0",
+    positioning: "延续 v2.0 使用方式，兼容插件内置绿幕抠图流程",
+    transparent: false,
+  },
+};
+const PUBLIC_IMAGE_MODELS = new Set(Object.keys(IMAGE_MODEL_DESCRIPTIONS));
 const APIMART_API_ROOT = String(process.env.APIMART_BASE_URL || process.env.APIMART_API_ROOT || "https://api.apib.ai").replace(/\/+$/, "");
 const APIMART_GENERATIONS_URL = `${APIMART_API_ROOT}/v1/images/generations`;
 const APIMART_TASKS_URL = `${APIMART_API_ROOT}/v1/tasks`;
@@ -21,6 +42,7 @@ const APIMART_COST_NOTICE = "APIMart defaults to 1k because real backend billing
 const CONFIG_PATH = join(homedir(), ".codex", "fhl-image-gen-config.json");
 const GREEN_PROCESSOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "green_screen_processor.py");
 const GREEN_SCREEN_PROMPT_SUFFIX = "Generate the requested subject on a perfectly uniform chroma key green background. Use a solid green background approximately RGB 0,255,0 outside the subject. Keep the subject fully separated from the background with a clean continuous outline. Do not add shadows, gradients, texture, fog, particles, floor, props, text, watermark, border, or background decoration outside the subject. Preserve the requested white sticker outline if specified. The green background must remain connected to all image edges. Do not use green as a subject color unless it is explicitly part of the requested subject. The output must be PNG.";
+const TRANSPARENT_PROMPT_SUFFIX = "Generate the requested subject on a truly transparent background. Do not draw a checkerboard, grid, mosaic, gray-white squares, floor, shadow, text, watermark, border, or any background pattern. Output a PNG with a real alpha channel.";
 const NO_PROMPT_REVISION_INSTRUCTIONS = "You are a tool runner. Pass the user prompt to image_generation VERBATIM. DO NOT rewrite, expand, polish, or revise it in any way. Use the exact text the user gave.";
 
 const MAX_GENERATION_COUNT = 9;
@@ -33,6 +55,7 @@ const MAX_EDIT_SOURCES = 10;
 const MAX_RETRIES = 3;
 const RETRY_BACKOFF_MS = 15_000;
 const REQUEST_TIMEOUT_MS = 180_000;
+const MODELS_REQUEST_TIMEOUT_MS = 30_000;
 const APIMART_SUBMIT_TIMEOUT_MS = 240_000;
 const APIMART_DOWNLOAD_TIMEOUT_MS = 60_000;
 const APIMART_TASK_TIMEOUT_MS = 1_800_000;
@@ -70,7 +93,9 @@ const FHL_TESTED_RATIO_SUPPORT = {
   generate: {
     "1K": [...SUPPORTED_RATIOS],
     "2K": ["1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "2:1", "1:2", "7:4", "4:7"],
-    "4K": ["1:1", "3:2", "2:3", "16:9", "9:16", "2:1", "1:2", "3:1", "1:3", "7:4", "4:7"],
+    // GPT Image 2.5 flare/sunburst returned HTTP 200 PNGs for all 15 tested
+    // 4K ratios. Some ratios are provider-normalized rather than exact-size.
+    "4K": [...SUPPORTED_RATIOS],
   },
   edit: {
     "1K": [...SUPPORTED_RATIOS],
@@ -200,6 +225,66 @@ function normalizeProvider(provider) {
   return PROVIDER_ALIASES[normalized] || null;
 }
 
+function normalizeImageModel(model) {
+  const normalized = String(model || "").trim();
+  if (!normalized || normalized.length > 200 || /[\u0000-\u001f\u007f\s/\\]/.test(normalized)) return null;
+  return normalized;
+}
+
+function imageModelDescription(model) {
+  const normalized = normalizeImageModel(model);
+  if (!normalized) return null;
+  const exact = IMAGE_MODEL_DESCRIPTIONS[normalized];
+  if (exact) return { model: normalized, ...exact };
+  if (/flare/i.test(normalized)) {
+    return { model: normalized, label: "Flare", positioning: "服务商 Flare 系列，偏向速度和批量生成", transparent: true };
+  }
+  if (/sunburst/i.test(normalized)) {
+    return { model: normalized, label: "Sunburst", positioning: "服务商 Sunburst 系列，偏向高精度和精细编辑；透明能力需以当前账户实测为准", transparent: true };
+  }
+  return { model: normalized, label: normalized, positioning: "服务商返回的图像模型，具体能力以实际请求结果为准", transparent: false };
+}
+
+function isNativeTransparentModel(model = IMAGE_MODEL) {
+  return model === "gpt-image-2.5-flare" || model === "gpt-image-2.5-sunburst";
+}
+
+function isLegacyGreenScreenModel(model = IMAGE_MODEL) {
+  return model === DEFAULT_IMAGE_MODEL;
+}
+
+function buildTransparentPrompt(prompt) {
+  return `${String(prompt || "").trim()}\n\n${TRANSPARENT_PROMPT_SUFFIX}`;
+}
+
+function formatImageModelCatalogChinese(catalog, options = {}) {
+  const lines = [];
+  if (options.apiConfigured) lines.push("API 已配置成功。", "");
+  lines.push("已自动检索到以下可用图像模型：");
+  const models = Array.isArray(catalog?.imageModels) ? catalog.imageModels : [];
+  if (models.length === 0) {
+    lines.push("（当前没有检索到可用的图像模型，请检查 API 权限或稍后重试。）");
+  } else {
+    for (const [index, model] of models.entries()) {
+      const description = imageModelDescription(model);
+      const transparent = description?.transparent
+        ? "支持原生透明 PNG"
+        : model === DEFAULT_IMAGE_MODEL
+          ? "透明图层使用插件内置绿幕抠图规则"
+          : "透明能力以实际请求结果为准";
+      lines.push(`${index + 1}. ${model}（${description?.label || model}）`);
+      lines.push(`   定位：${description?.positioning || "服务商图像模型"}`);
+      lines.push(`   透明图层：${transparent}`);
+    }
+  }
+  if (options.requireSelection) {
+    lines.push("", "请选择一个模型固定到插件全局设置，例如：切换到 gpt-image-2.5-flare。", "在完成选择前，插件不会执行普通生图请求。");
+  } else if (catalog?.currentModel) {
+    lines.push("", `当前固定模型：${catalog.currentModel}`);
+  }
+  return lines.join("\n");
+}
+
 function normalizeApimartResolution(value) {
   const normalized = String(value || "").trim().toLowerCase();
   if (normalized === "1k" || normalized === "2k" || normalized === "4k") return normalized;
@@ -291,9 +376,24 @@ function normalizeConfigShape(config) {
   const source = config && typeof config === "object" ? { ...config } : {};
   const normalized = { ...source };
   let changed = false;
+  const sourceWorkers = Array.isArray(source.workers) ? source.workers : [];
+  const hasLegacyWorker = !!source.apiKey || sourceWorkers.length > 0;
+  const configuredImageModel = normalizeImageModel(source.imageModel);
+  if (configuredImageModel) {
+    normalized.imageModel = configuredImageModel;
+  } else {
+    normalized.imageModel = DEFAULT_IMAGE_MODEL;
+    if (source.imageModel !== DEFAULT_IMAGE_MODEL) changed = true;
+  }
+  const selectionRequired = source.imageModelSelectionRequired === true;
+  normalized.imageModelSelectionRequired = selectionRequired;
+  if (source.imageModelSelectionRequired !== selectionRequired) changed = true;
+  if (source.imageModelCatalog != null && typeof source.imageModelCatalog !== "object") {
+    delete normalized.imageModelCatalog;
+    changed = true;
+  }
   const now = new Date().toISOString();
   const normalizedWorkers = [];
-  const sourceWorkers = Array.isArray(source.workers) ? source.workers : [];
 
   if (source.apiKey && sourceWorkers.length === 0) {
     normalizedWorkers.push({
@@ -352,6 +452,13 @@ function normalizeConfigShape(config) {
     changed = true;
   }
   if (!Array.isArray(source.workers)) changed = true;
+  // Existing v0.2.x configurations keep gpt-image-2 for compatibility. A
+  // fresh configuration becomes selection-gated only when its first FHL key
+  // is saved in the --set-key / --add-worker-key handlers below.
+  if (!hasLegacyWorker && source.imageModelSelectionRequired == null && normalized.imageModelSelectionRequired !== false) {
+    normalized.imageModelSelectionRequired = false;
+    changed = true;
+  }
   return { config: normalized, changed };
 }
 
@@ -447,6 +554,10 @@ function buildConfigSummary(config, options = {}) {
     keyPreview: fhlWorkers.length === 1 ? previewKey(fhlWorkers[0].apiKey) : null,
     defaultProvider: PROVIDER_FHL,
     fhlApiMode,
+    imageModel: IMAGE_MODEL,
+    imageModelSelectionRequired: config.imageModelSelectionRequired === true,
+    imageModelDescription: imageModelDescription(IMAGE_MODEL),
+    imageModelCatalog: config.imageModelCatalog || null,
     workerCount: visibleWorkers.length,
     workerLimit: MAX_WORKERS,
     workerLimitExceeded: visibleWorkers.length > MAX_WORKERS,
@@ -917,6 +1028,85 @@ async function requestWithTimeout(url, init, timeoutMs) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function isImageModelName(model) {
+  return /image|dall(?:-?e)?|imagen/i.test(String(model || ""));
+}
+
+function extractModelIds(payload) {
+  const items = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload?.models)
+      ? payload.models
+      : Array.isArray(payload)
+        ? payload
+        : [];
+  return [...new Set(items.map((item) => {
+    if (typeof item === "string") return item.trim();
+    return String(item?.id || item?.name || item?.model || "").trim();
+  }).filter(Boolean))].sort((left, right) => left.localeCompare(right));
+}
+
+function summarizeModelError(error) {
+  return String(error || "Unknown model list error")
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .slice(0, 300);
+}
+
+async function fetchFhlImageModelCatalog(config) {
+  const workers = getConfiguredWorkers(config, { provider: PROVIDER_FHL, requireEnabled: true });
+  const results = [];
+  for (const worker of workers) {
+    try {
+      const response = await requestWithTimeout(MODELS_URL, {
+        headers: { Accept: "application/json", Authorization: `Bearer ${worker.apiKey}` },
+      }, MODELS_REQUEST_TIMEOUT_MS);
+      const body = await response.text();
+      let payload = null;
+      try { payload = JSON.parse(body); } catch {}
+      const modelIds = extractModelIds(payload);
+      results.push({
+        worker: worker.name,
+        status: response.status,
+        ok: response.ok,
+        totalModels: modelIds.length,
+        imageModels: modelIds.filter(isImageModelName),
+        ...(response.ok ? {} : { error: summarizeModelError(parseErrorBody(response.status, body)) }),
+      });
+    } catch (error) {
+      results.push({ worker: worker.name, ok: false, error: summarizeModelError(error?.message || error) });
+    }
+  }
+  const discoveredImageModels = [...new Set(results.flatMap((result) => result.imageModels || []))].sort((left, right) => left.localeCompare(right));
+  const imageModels = discoveredImageModels.filter((model) => PUBLIC_IMAGE_MODELS.has(model));
+  return {
+    endpoint: MODELS_URL,
+    currentModel: IMAGE_MODEL,
+    imageModels,
+    discoveredImageModels,
+    modelDetails: imageModels.map(imageModelDescription),
+    fetchedAt: new Date().toISOString(),
+    workers: results,
+    successfulWorkerCount: results.filter((result) => result.ok).length,
+  };
+}
+
+function persistImageModelCatalog(config, catalog) {
+  if (!catalog || !Array.isArray(catalog.imageModels)) return;
+  config.imageModelCatalog = {
+    fetchedAt: catalog.fetchedAt || new Date().toISOString(),
+    imageModels: catalog.imageModels,
+  };
+}
+
+async function refreshAndReportImageModelCatalog(config, options = {}) {
+  const catalog = await fetchFhlImageModelCatalog(config);
+  persistImageModelCatalog(config, catalog);
+  saveConfig(config);
+  console.log(formatImageModelCatalogChinese(catalog, options));
+  if (catalog.successfulWorkerCount === 0 || catalog.imageModels.length === 0) return { ok: false, catalog };
+  return { ok: true, catalog };
 }
 
 function powerShellJsonRequest(apiKey, method, url, body = null, timeoutMs = APIMART_SUBMIT_TIMEOUT_MS) {
@@ -1430,8 +1620,8 @@ function extractImagesFromResponse(data) {
     .filter((item) => typeof item === "string" && item.trim());
 }
 
-function buildImagesGenerationBody(prompt, size) {
-  return {
+function buildImagesGenerationBody(prompt, size, options = {}) {
+  const body = {
     model: IMAGE_MODEL,
     prompt: buildImagesPrompt(prompt, size),
     n: 1,
@@ -1440,6 +1630,8 @@ function buildImagesGenerationBody(prompt, size) {
     output_format: "png",
     response_format: "b64_json",
   };
+  if (options.background === "transparent") body.background = "transparent";
+  return body;
 }
 
 function diagnosticImageFieldName(fieldMode, index) {
@@ -1448,7 +1640,7 @@ function diagnosticImageFieldName(fieldMode, index) {
   return index === 0 ? "image" : "image[]";
 }
 
-function buildImagesEditFormWithFieldMode(prompt, size, sources, fieldMode = "mixed") {
+function buildImagesEditFormWithFieldMode(prompt, size, sources, fieldMode = "mixed", options = {}) {
   const form = new FormData();
   const sourceList = Array.isArray(sources) ? sources : [];
   sourceList.forEach((source, index) => {
@@ -1465,11 +1657,12 @@ function buildImagesEditFormWithFieldMode(prompt, size, sources, fieldMode = "mi
   form.append("quality", "auto");
   form.append("output_format", "png");
   form.append("response_format", "b64_json");
+  if (options.background === "transparent") form.append("background", "transparent");
   return form;
 }
 
-function buildImagesEditForm(prompt, size, sources) {
-  return buildImagesEditFormWithFieldMode(prompt, size, sources, "repeat-image");
+function buildImagesEditForm(prompt, size, sources, options = {}) {
+  return buildImagesEditFormWithFieldMode(prompt, size, sources, "repeat-image", options);
 }
 
 function extractImagesFromImagesApiResponse(data) {
@@ -1598,6 +1791,116 @@ function readPngDimensions(buffer) {
     width: buffer.readUInt32BE(16),
     height: buffer.readUInt32BE(20),
   };
+}
+
+function paethPredictor(left, above, upperLeft) {
+  const estimate = left + above - upperLeft;
+  const distanceLeft = Math.abs(estimate - left);
+  const distanceAbove = Math.abs(estimate - above);
+  const distanceUpperLeft = Math.abs(estimate - upperLeft);
+  if (distanceLeft <= distanceAbove && distanceLeft <= distanceUpperLeft) return left;
+  if (distanceAbove <= distanceUpperLeft) return above;
+  return upperLeft;
+}
+
+function readPngAlphaInfo(buffer) {
+  const base = {
+    validPng: false,
+    width: null,
+    height: null,
+    bitDepth: null,
+    colorType: null,
+    hasAlphaChannel: false,
+    transparentPixels: null,
+    visiblePixels: null,
+    opaquePixels: null,
+    minAlpha: null,
+    maxAlpha: null,
+    error: null,
+  };
+  if (!Buffer.isBuffer(buffer) || buffer.length < 33) return { ...base, error: "PNG buffer is too short" };
+  const dimensions = readPngDimensions(buffer);
+  if (!dimensions) return { ...base, error: "Invalid PNG signature or IHDR" };
+
+  let bitDepth = null;
+  let colorType = null;
+  let interlaceMethod = null;
+  const idat = [];
+  let offset = 8;
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buffer.length) return { ...base, ...dimensions, error: "Truncated PNG chunk" };
+    if (type === "IHDR" && length >= 13) {
+      bitDepth = buffer[dataStart + 8];
+      colorType = buffer[dataStart + 9];
+      interlaceMethod = buffer[dataStart + 12];
+    } else if (type === "IDAT") {
+      idat.push(buffer.subarray(dataStart, dataEnd));
+    }
+    offset = dataEnd + 4;
+    if (type === "IEND") break;
+  }
+
+  const hasAlphaChannel = colorType === 4 || colorType === 6;
+  const result = {
+    ...base,
+    validPng: true,
+    ...dimensions,
+    bitDepth,
+    colorType,
+    hasAlphaChannel,
+  };
+  if (!hasAlphaChannel) return result;
+  if (bitDepth !== 8) return { ...result, error: `Unsupported alpha bit depth: ${bitDepth}` };
+  if (interlaceMethod !== 0) return { ...result, error: `Unsupported interlace method: ${interlaceMethod}` };
+  const channels = colorType === 6 ? 4 : 2;
+  const rowBytes = dimensions.width * channels;
+  let raw;
+  try {
+    raw = inflateSync(Buffer.concat(idat));
+  } catch (error) {
+    return { ...result, error: `PNG IDAT inflate failed: ${error.message}` };
+  }
+  const expectedBytes = dimensions.height * (rowBytes + 1);
+  if (raw.length < expectedBytes) return { ...result, error: "PNG scanline data is truncated" };
+
+  let previous = Buffer.alloc(rowBytes);
+  let transparentPixels = 0;
+  let visiblePixels = 0;
+  let opaquePixels = 0;
+  let minAlpha = 255;
+  let maxAlpha = 0;
+  const alphaOffset = colorType === 6 ? 3 : 1;
+  for (let y = 0; y < dimensions.height; y += 1) {
+    const filter = raw[y * (rowBytes + 1)];
+    const sourceStart = y * (rowBytes + 1) + 1;
+    const current = Buffer.alloc(rowBytes);
+    for (let x = 0; x < rowBytes; x += 1) {
+      const left = x >= channels ? current[x - channels] : 0;
+      const above = previous[x] || 0;
+      const upperLeft = x >= channels ? previous[x - channels] || 0 : 0;
+      const value = raw[sourceStart + x];
+      if (filter === 0) current[x] = value;
+      else if (filter === 1) current[x] = (value + left) & 0xff;
+      else if (filter === 2) current[x] = (value + above) & 0xff;
+      else if (filter === 3) current[x] = (value + Math.floor((left + above) / 2)) & 0xff;
+      else if (filter === 4) current[x] = (value + paethPredictor(left, above, upperLeft)) & 0xff;
+      else return { ...result, error: `Unsupported PNG filter: ${filter}` };
+    }
+    for (let x = 0; x < dimensions.width; x += 1) {
+      const alpha = current[x * channels + alphaOffset];
+      if (alpha < 255) transparentPixels += 1;
+      if (alpha > 0) visiblePixels += 1;
+      if (alpha === 255) opaquePixels += 1;
+      minAlpha = Math.min(minAlpha, alpha);
+      maxAlpha = Math.max(maxAlpha, alpha);
+    }
+    previous = current;
+  }
+  return { ...result, transparentPixels, visiblePixels, opaquePixels, minAlpha, maxAlpha };
 }
 
 function powershellSingleQuoted(value) {
@@ -1827,7 +2130,7 @@ async function generateImageViaImages(apiKey, prompt, size, outputDir, options =
         Accept: "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(buildImagesGenerationBody(prompt, size)),
+      body: JSON.stringify(buildImagesGenerationBody(prompt, size, options)),
     }, REQUEST_TIMEOUT_MS);
     if (!res.ok) return { ok: false, status: res.status, elapsed: Date.now() - start, error: await parseErrorResponse(res), routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES) };
 
@@ -1846,6 +2149,21 @@ async function generateImageViaImages(apiKey, prompt, size, outputDir, options =
       : saveBase64Image(extracted.images[0], outputDir, "img", null, resize ? size : null);
     const elapsed = Date.now() - start;
     if (!saved) return { ok: false, status: res.status, elapsed, error: "No b64_json image in Images API response", routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES) };
+    if (options.requireAlpha === true) {
+      const alphaInfo = readPngAlphaInfo(readFileSync(saved.path));
+      if (!alphaInfo.validPng || !alphaInfo.hasAlphaChannel || alphaInfo.transparentPixels <= 0 || alphaInfo.visiblePixels <= 0) {
+        return {
+          ok: false,
+          status: res.status,
+          elapsed,
+          path: saved.path,
+          alphaInfo,
+          error: "Transparent request did not return a readable PNG with real transparent and visible pixels",
+          routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES),
+        };
+      }
+      saved.alphaInfo = alphaInfo;
+    }
     return { ok: true, status: res.status, elapsed, routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES), ...saved };
   } catch (error) {
     return {
@@ -2271,6 +2589,282 @@ function ratioStressRecord(task, result) {
   };
 }
 
+const MODEL_MATRIX_QUALITIES = ["2K", "4K"];
+const V2_MODEL_MATRIX = {
+  "2K": {
+    "1:1": "2048x2048", "3:2": "2048x1360", "2:3": "1360x2048", "4:3": "2048x1536", "3:4": "1536x2048",
+    "5:4": "2040x1632", "4:5": "1632x2040", "16:9": "2048x1152", "9:16": "1152x2048", "2:1": "2048x1024",
+    "1:2": "1024x2048", "3:1": "2040x680", "1:3": "680x2040", "7:4": "2208x1264", "4:7": "1264x2208",
+  },
+  "4K": { ...SIZE_MATRIX["4K"] },
+};
+
+function buildModelMatrixTasks(prompt, quality, outputRoot, subdir = "initial") {
+  const normalizedQuality = String(quality || "").trim().toUpperCase();
+  const matrix = V2_MODEL_MATRIX[normalizedQuality] || {};
+  const taskRoot = join(outputRoot, subdir);
+  return Object.entries(matrix).map(([ratio, requestSize], index) => {
+    const sequence = String(index + 1).padStart(2, "0");
+    return {
+      index: index + 1,
+      prompt,
+      model: IMAGE_MODEL,
+      quality: normalizedQuality,
+      ratio,
+      requestSize,
+      outputPath: join(taskRoot, `${sequence}_${ratioFileSlug(ratio)}_${requestSize}.png`),
+      startText: `${IMAGE_MODEL} ${normalizedQuality} ${ratio} (${requestSize})`,
+    };
+  });
+}
+
+function classifyModelMatrixResult(task, result) {
+  if (!result?.ok) {
+    const text = String(result?.error || "").toLowerCase();
+    const temporary = result?.retryable === true
+      || ["http 429", "http 500", "http 502", "http 503", "http 504", "http 524", "timeout", "temporarily", "unavailable", "rate limit", "gateway"].some((pattern) => text.includes(pattern));
+    return temporary ? "temporary_upstream_failure" : "confirmed_failure";
+  }
+  const requested = parseSizeForAspect(task.requestSize);
+  if (requested && result.width === requested.width && result.height === requested.height) return "exact_size_success";
+  const error = ratioStressError(task.requestSize, result.width, result.height);
+  if (error != null && error <= 0.03) return "aspect_only_supported";
+  return "dimension_mismatch";
+}
+
+function modelMatrixRecord(task, result, phase) {
+  const requested = parseSizeForAspect(task.requestSize);
+  const actualRatio = ratioStressActualRatio(result?.width, result?.height);
+  const ratioError = ratioStressError(task.requestSize, result?.width, result?.height);
+  const fileBytes = result?.path && existsSync(result.path) ? readFileSync(result.path).length : null;
+  return {
+    phase,
+    model: task.model,
+    quality: task.quality,
+    index: task.index,
+    ratio: task.ratio,
+    requestSize: task.requestSize,
+    requestedWidth: requested?.width || null,
+    requestedHeight: requested?.height || null,
+    classification: classifyModelMatrixResult(task, result),
+    ok: !!result?.ok,
+    status: result?.status || null,
+    workerId: result?.workerId || null,
+    workerName: result?.workerName || null,
+    workerLabel: result?.workerLabel || null,
+    elapsedMs: result?.elapsed || 0,
+    seconds: Number(((result?.elapsed || 0) / 1000).toFixed(1)),
+    attempts: result?.attempts || 0,
+    retries: result?.retries || 0,
+    path: result?.path || null,
+    fileSize: result?.fileSize || null,
+    bytes: fileBytes,
+    actualWidth: result?.width || null,
+    actualHeight: result?.height || null,
+    actualSize: result?.dimensions || null,
+    actualRatio: actualRatio == null ? null : Number(actualRatio.toFixed(6)),
+    ratioErrorPercent: ratioError == null ? null : Number((ratioError * 100).toFixed(3)),
+    png: !!(result?.path && existsSync(result.path) && readPngDimensions(readFileSync(result.path))),
+    error: result?.error || null,
+  };
+}
+
+function writeModelMatrixReports(outputRoot, records, prompt, model, quality, initialReport, retryReport = null) {
+  mkdirSync(outputRoot, { recursive: true });
+  const counts = records.reduce((acc, item) => {
+    acc[item.classification] = (acc[item.classification] || 0) + 1;
+    return acc;
+  }, {});
+  const manifest = {
+    createdAt: new Date().toISOString(),
+    provider: PROVIDER_FHL,
+    route: "images_generations",
+    model,
+    quality,
+    prompt,
+    concurrency: initialReport.initialConcurrency,
+    peakConcurrency: initialReport.peakConcurrency,
+    elapsedMs: initialReport.elapsed + (retryReport?.elapsed || 0),
+    retest: retryReport ? {
+      concurrency: retryReport.initialConcurrency,
+      peakConcurrency: retryReport.peakConcurrency,
+      elapsedMs: retryReport.elapsed,
+      total: retryReport.total,
+    } : null,
+    counts,
+    workerStats: initialReport.workerStats,
+    retestWorkerStats: retryReport?.workerStats || [],
+    results: records,
+  };
+  const manifestPath = join(outputRoot, "manifest.json");
+  writeTextFileAtomic(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+  const summaryPath = join(outputRoot, "summary.csv");
+  const columns = ["phase", "model", "quality", "index", "ratio", "requestSize", "classification", "ok", "status", "worker", "seconds", "attempts", "retries", "actualSize", "actualWidth", "actualHeight", "actualRatio", "ratioErrorPercent", "png", "fileSize", "bytes", "path", "error"];
+  writeCsvFile(summaryPath, [columns, ...records.map((item) => columns.map((column) => {
+    if (column === "worker") return item.workerLabel || item.workerName || item.workerId || "";
+    return item[column] ?? "";
+  }))]);
+  const failuresPath = join(outputRoot, "failures.json");
+  writeTextFileAtomic(failuresPath, JSON.stringify(records.filter((item) => item.classification !== "exact_size_success"), null, 2), "utf8");
+  return { manifestPath, summaryPath, failuresPath, manifest, counts };
+}
+
+async function runModelMatrixTest(config, flags, prompts) {
+  if (prompts.length === 0) {
+    console.error("ERROR: --fhl-model-matrix-test requires --prompt <text>.");
+    return 1;
+  }
+  const quality = String(flags.matrixQuality || "").trim().toUpperCase();
+  if (!MODEL_MATRIX_QUALITIES.includes(quality)) {
+    console.error(`ERROR: --matrix-quality must be 2K or 4K. Received "${flags.matrixQuality || ""}".`);
+    return 1;
+  }
+  const workers = getConfiguredWorkers(config, { provider: PROVIDER_FHL, requireEnabled: true });
+  if (workers.length === 0) {
+    console.error("ERROR: No enabled FHL worker is configured.");
+    return 1;
+  }
+  const catalog = await fetchFhlImageModelCatalog(config);
+  if (!catalog.imageModels.includes(IMAGE_MODEL)) {
+    console.error(`ERROR: Fixed image model is not present in current FHL model catalog: ${IMAGE_MODEL}`);
+    return 1;
+  }
+  const outputRoot = resolveOutputDir(flags.outputDir || join(homedir(), "Pictures", "fhl-image-gen", "v0.3-model-matrix-20261105", IMAGE_MODEL, quality));
+  const tasks = buildModelMatrixTasks(prompts[0], quality, outputRoot, "initial");
+  const concurrency = clampInteger(flags.matrixConcurrency ?? MAX_CONCURRENCY, 1, MAX_CONCURRENCY, MAX_CONCURRENCY);
+  const slotsPerWorker = clampInteger(flags.matrixSlotsPerWorker ?? 1, 1, 8, 1);
+  const matrixWorkers = workers.flatMap((worker) => Array.from({ length: slotsPerWorker }, (_, index) => ({
+    ...worker,
+    id: slotsPerWorker === 1 ? worker.id : `${worker.id}#matrix-${index + 1}`,
+    name: slotsPerWorker === 1 ? worker.name : `${worker.name}#matrix-${index + 1}`,
+  })));
+  console.log(`FHL model matrix test: model=${IMAGE_MODEL} quality=${quality} tasks=${tasks.length} concurrency=${concurrency} workers=${workers.length} slotsPerWorker=${slotsPerWorker}`);
+  console.log(`Output: ${outputRoot}`);
+  if (flags.dryRun) {
+    for (const task of tasks) console.log(`DRY ${task.index} ${task.ratio} request=${task.requestSize} output=${task.outputPath}`);
+    return 0;
+  }
+  const runQueue = async (queueTasks, phase, queueConcurrency, queueOutputRoot, queueWorkers = matrixWorkers) => runWorkerTaskQueue(queueWorkers, queueTasks, {
+    concurrency: queueConcurrency,
+    adaptive: true,
+    maxRetries: MAX_RETRIES,
+    retryDelayMs: RETRY_BACKOFF_MS,
+    outputDir: queueOutputRoot,
+    returnReport: true,
+    onTaskStart: (task, context) => console.log(`[${context.index + 1}/${context.total}] ${phase} ${task.startText} via ${workerLabel(context.worker)} [Images API]`),
+    runTask: async (worker, task) => generateImageForWorker(worker, task.prompt, task.requestSize, queueOutputRoot, {
+      resize: false,
+      savePath: task.outputPath,
+      fhlApiMode: FHL_API_MODE_IMAGES,
+    }),
+  });
+  const initialReport = await runQueue(tasks, "initial", concurrency, join(outputRoot, "initial"));
+  let records = tasks.map((task, index) => modelMatrixRecord(task, initialReport.results[index] || null, "initial"));
+  const retryTasks = tasks.filter((task, index) => records[index].classification !== "exact_size_success");
+  let retryReport = null;
+  if (retryTasks.length > 0) {
+    const retryRoot = join(outputRoot, "retest");
+    const retryQueueTasks = retryTasks.map((task) => ({ ...task, outputPath: join(retryRoot, basename(task.outputPath)) }));
+    retryReport = await runQueue(retryQueueTasks, "retest", 1, retryRoot, workers);
+    const retryRecords = retryQueueTasks.map((task, index) => modelMatrixRecord(task, retryReport.results[index] || null, "retest"));
+    const retryByKey = new Map(retryRecords.map((item) => [`${item.quality}:${item.ratio}`, item]));
+    records = records.map((item) => retryByKey.get(`${item.quality}:${item.ratio}`) || item);
+  }
+  const report = writeModelMatrixReports(outputRoot, records, prompts[0], IMAGE_MODEL, quality, initialReport, retryReport);
+  console.log(`Matrix summary: ${JSON.stringify(report.counts)}`);
+  console.log(`Manifest: ${report.manifestPath}`);
+  console.log(`Summary CSV: ${report.summaryPath}`);
+  console.log(`Failures: ${report.failuresPath}`);
+  printWorkerStats(initialReport);
+  if (retryReport) printWorkerStats(retryReport);
+  return records.some((item) => item.classification !== "exact_size_success") ? 1 : 0;
+}
+
+function classifyTransparentAlpha(result, alphaInfo) {
+  if (!result?.ok) return "request_failed";
+  if (!alphaInfo?.validPng) return "invalid_png";
+  if (!alphaInfo.hasAlphaChannel) return "no_alpha_channel";
+  if (alphaInfo.transparentPixels > 0 && alphaInfo.visiblePixels > 0) return "real_alpha_transparency";
+  return "alpha_channel_but_opaque";
+}
+
+async function runTransparentAlphaTest(config, flags, prompts) {
+  if (prompts.length === 0) {
+    console.error("ERROR: --fhl-transparent-alpha-test requires --prompt <text>.");
+    return 1;
+  }
+  const workers = getConfiguredWorkers(config, { provider: PROVIDER_FHL, requireEnabled: true });
+  if (workers.length === 0) {
+    console.error("ERROR: No enabled FHL worker is configured.");
+    return 1;
+  }
+  const catalog = await fetchFhlImageModelCatalog(config);
+  if (!catalog.imageModels.includes(IMAGE_MODEL)) {
+    console.error(`ERROR: Fixed image model is not present in current FHL model catalog: ${IMAGE_MODEL}`);
+    return 1;
+  }
+  const requestedAspect = flags.aspect ?? flags.ratio ?? "1:1";
+  const { quality, ratio, size } = resolveGenerationParams(
+    { ...flags, quality: flags.quality || "2K", aspect: requestedAspect },
+    { quality: flags.quality || "2K", ratio: requestedAspect },
+    { provider: PROVIDER_FHL, operation: "generate" },
+  );
+  const outputRoot = resolveOutputDir(flags.outputDir || join(homedir(), "Pictures", "fhl-image-gen", `v0.3-transparent-alpha-${timestamp()}`, IMAGE_MODEL));
+  const outputPath = join(outputRoot, `transparent_${timestamp()}_${ratioFileSlug(ratio)}.png`);
+  const prompt = `${prompts[0]}\n\nGenerate an isolated subject on a truly transparent background. Do not draw a checkerboard, grid, mosaic, gray-white squares, floor, shadow, text, watermark, or any background pattern. Output a PNG with a real alpha channel.`;
+  console.log(`FHL transparent alpha test: model=${IMAGE_MODEL} quality=${quality} ratio=${ratio} size=${size}`);
+  console.log(`Output: ${outputPath}`);
+  if (flags.dryRun) return 0;
+
+  const report = await runWorkerTaskQueue(workers, [{ prompt, startText: `${IMAGE_MODEL} transparent alpha` }], {
+    concurrency: 1,
+    adaptive: true,
+    maxRetries: MAX_RETRIES,
+    retryDelayMs: RETRY_BACKOFF_MS,
+    outputDir: outputRoot,
+    returnReport: true,
+    onTaskStart: (task, context) => console.log(`Starting transparent alpha request via ${workerLabel(context.worker)} [Images API]`),
+    runTask: async (worker, task) => generateImageForWorker(worker, task.prompt, size, outputRoot, {
+      resize: false,
+      savePath: outputPath,
+      fhlApiMode: FHL_API_MODE_IMAGES,
+      background: "transparent",
+    }),
+  });
+  const result = report.results[0] || null;
+  const alphaInfo = result?.path && existsSync(result.path) ? readPngAlphaInfo(readFileSync(result.path)) : null;
+  const record = {
+    createdAt: new Date().toISOString(),
+    provider: PROVIDER_FHL,
+    route: "images_generations",
+    model: IMAGE_MODEL,
+    quality,
+    ratio,
+    requestSize: size,
+    prompt,
+    request: { background: "transparent", output_format: "png", response_format: "b64_json" },
+    ok: !!result?.ok,
+    status: result?.status || null,
+    worker: result?.workerLabel || result?.workerName || result?.workerId || null,
+    elapsedMs: result?.elapsed || 0,
+    attempts: result?.attempts || 0,
+    retries: result?.retries || 0,
+    path: result?.path || null,
+    fileSize: result?.fileSize || null,
+    dimensions: result?.dimensions || null,
+    classification: classifyTransparentAlpha(result, alphaInfo),
+    png: alphaInfo,
+    error: result?.error || null,
+  };
+  const reportPath = join(outputRoot, "transparent-alpha-report.json");
+  saveTextArtifact(reportPath, JSON.stringify(record, null, 2));
+  console.log(`Classification: ${record.classification}`);
+  console.log(`Report: ${reportPath}`);
+  console.log(`PNG: ${record.path || "none"}`);
+  printWorkerStats(report);
+  return record.classification === "real_alpha_transparency" ? 0 : 1;
+}
+
 function writeFhl4kRatioStressReports(outputRoot, tasks, report, prompt) {
   mkdirSync(outputRoot, { recursive: true });
   const records = tasks.map((task, index) => ratioStressRecord(task, report.results[index] || null));
@@ -2620,7 +3214,7 @@ async function editImageViaImagesOnce(apiKey, sources, prompt, size, outputDir, 
         Accept: "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: buildImagesEditForm(prompt, size, sources),
+      body: buildImagesEditForm(prompt, size, sources, options),
     }, REQUEST_TIMEOUT_MS);
     if (!res.ok) return { ok: false, elapsed: Date.now() - start, error: await parseErrorResponse(res), sourceName, routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES) };
 
@@ -2639,6 +3233,21 @@ async function editImageViaImagesOnce(apiKey, sources, prompt, size, outputDir, 
       : saveBase64Image(extracted.images[0], outputDir, "edit", options.saveIndex ?? null, resize ? size : null);
     const elapsed = Date.now() - start;
     if (!saved) return { ok: false, elapsed, error: "No b64_json image in Images API response", sourceName, routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES) };
+    if (options.requireAlpha === true) {
+      const alphaInfo = readPngAlphaInfo(readFileSync(saved.path));
+      if (!alphaInfo.validPng || !alphaInfo.hasAlphaChannel || alphaInfo.transparentPixels <= 0 || alphaInfo.visiblePixels <= 0) {
+        return {
+          ok: false,
+          elapsed,
+          path: saved.path,
+          alphaInfo,
+          sourceName,
+          error: "Transparent edit did not return a readable PNG with real transparent and visible pixels",
+          routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES),
+        };
+      }
+      saved.alphaInfo = alphaInfo;
+    }
     return { ok: true, elapsed, ...saved, sourceName, routeLabel: fhlModeLabel(FHL_API_MODE_IMAGES) };
   } catch (error) {
     return {
@@ -3207,14 +3816,14 @@ async function runSingleGenerate(workers, prompt, size, outputDir, options = {})
     },
     runTask: async (worker, task) => {
       if (workerProvider(worker) === PROVIDER_APIMART) {
-        return generateImageForWorker(worker, task.prompt, size, outputDir, { resize, apimartResolution: options.apimartResolution });
+        return generateImageForWorker(worker, task.prompt, size, outputDir, { resize, apimartResolution: options.apimartResolution, background: options.background });
       }
       if (task.fhlApiMode) {
-        return generateImageForWorker(worker, task.prompt, size, outputDir, { resize, fhlApiMode: task.fhlApiMode });
+        return generateImageForWorker(worker, task.prompt, size, outputDir, { resize, fhlApiMode: task.fhlApiMode, background: options.background, requireAlpha: options.requireAlpha });
       }
       return runSingleTaskWithApiMode(apiMode, {
         responses: () => generateImage(worker.apiKey, task.prompt, size, outputDir, { resize }),
-        images: () => generateImageViaImages(worker.apiKey, task.prompt, size, outputDir, { resize }),
+        images: () => generateImageViaImages(worker.apiKey, task.prompt, size, outputDir, { resize, background: options.background, requireAlpha: options.requireAlpha }),
       });
     },
   });
@@ -3263,14 +3872,14 @@ async function runSingleEdit(workers, imagePath, prompt, size, outputDir, option
     },
     runTask: async (worker, task) => {
       if (workerProvider(worker) === PROVIDER_APIMART) {
-        return editImageForWorker(worker, task.sources, prompt, size, outputDir, { resize, apimartResolution: options.apimartResolution });
+        return editImageForWorker(worker, task.sources, prompt, size, outputDir, { resize, apimartResolution: options.apimartResolution, background: options.background });
       }
       if (task.fhlApiMode) {
-        return editImageForWorker(worker, task.sources, prompt, size, outputDir, { resize, fhlApiMode: task.fhlApiMode });
+        return editImageForWorker(worker, task.sources, prompt, size, outputDir, { resize, fhlApiMode: task.fhlApiMode, background: options.background, requireAlpha: options.requireAlpha });
       }
       return runSingleTaskWithApiMode(apiMode, {
         responses: () => editImageViaResponsesOnce(worker.apiKey, task.sources, prompt, size, outputDir, { resize }),
-        images: () => editImageViaImagesOnce(worker.apiKey, task.sources, prompt, size, outputDir, { resize }),
+        images: () => editImageViaImagesOnce(worker.apiKey, task.sources, prompt, size, outputDir, { resize, background: options.background, requireAlpha: options.requireAlpha }),
       });
     },
   });
@@ -3340,6 +3949,8 @@ async function editImage(workers, imagePaths, prompt, size, outputDir, count = 1
       fhlApiMode: task.fhlApiMode,
       saveIndex: task.saveIndex,
       apimartResolution: options.apimartResolution,
+      background: options.background,
+      requireAlpha: options.requireAlpha,
     }),
   });
 
@@ -3371,6 +3982,8 @@ async function runBatch(workers, prompts, size, concurrency, outputDir, options 
     resize = false,
     returnReport = false,
     fhlApiMode = FHL_API_MODE_IMAGES,
+    background = null,
+    requireAlpha = false,
   } = options;
 
   const tasks = prompts.map((prompt, index) => ({
@@ -3395,6 +4008,10 @@ async function runBatch(workers, prompts, size, concurrency, outputDir, options 
       resize,
       fhlApiMode: task.fhlApiMode,
       apimartResolution: options.apimartResolution,
+      background: options.background,
+      requireAlpha: options.requireAlpha,
+      background,
+      requireAlpha,
     }),
   });
 
@@ -4713,6 +5330,46 @@ async function runImagesEditSelfTest() {
   return 0;
 }
 
+function runV030SelfTest() {
+  const source = {
+    sourceName: "fixture.png",
+    sourceBuffer: Buffer.from("fixture"),
+    mimeType: "image/png",
+    ext: "png",
+  };
+  const generateBody = buildImagesGenerationBody("透明测试", "2048x2048", { background: "transparent" });
+  const editForm = buildImagesEditForm("透明编辑测试", "2048x2048", [source], { background: "transparent" });
+  const legacy = normalizeConfigShape({
+    workers: [{ id: "worker-1", name: "default", provider: "fhl", apiKey: "fixture-key", enabled: true }],
+  }).config;
+  const pending = normalizeConfigShape({ ...legacy, imageModelSelectionRequired: true }).config;
+  const catalog = {
+    imageModels: ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"],
+    currentModel: "gpt-image-2",
+  };
+  const guide = formatImageModelCatalogChinese(catalog, { apiConfigured: true, requireSelection: true });
+  const checks = {
+    generationTransparentPayload: generateBody.background === "transparent"
+      && generateBody.output_format === "png"
+      && generateBody.response_format === "b64_json",
+    editTransparentPayload: editForm.get("background") === "transparent"
+      && editForm.get("output_format") === "png"
+      && editForm.get("response_format") === "b64_json",
+    legacyMigration: legacy.imageModel === DEFAULT_IMAGE_MODEL && legacy.imageModelSelectionRequired === false,
+    selectionGateState: pending.imageModelSelectionRequired === true,
+    modelDescriptions: guide.includes("Flare")
+      && guide.includes("Sunburst")
+      && guide.includes("绿幕抠图")
+      && guide.includes("API 已配置成功"),
+    nativeTransparentModels: isNativeTransparentModel("gpt-image-2.5-flare")
+      && isNativeTransparentModel("gpt-image-2.5-sunburst")
+      && !isNativeTransparentModel("gpt-image-2"),
+  };
+  const ok = Object.values(checks).every(Boolean);
+  console.log(JSON.stringify({ ok, checks }, null, 2));
+  return ok ? 0 : 1;
+}
+
 async function runRouteFallbackSelfTest() {
   console.log("Route self-test: FHL public routing should stay on Images API.");
 
@@ -4946,6 +5603,8 @@ function parseArgs(argv) {
   while (i < argv.length) {
     const value = argv[i];
     if (value === "--get-config") args.flags.getConfig = true;
+    else if (value === "--list-image-models") args.flags.listImageModels = true;
+    else if (value === "--set-image-model" && argv[i + 1]) args.flags.setImageModel = argv[++i];
     else if (value === "--doctor") args.flags.doctor = true;
     else if (value === "--list-workers") args.flags.listWorkers = true;
     else if (value === "--provider" && argv[i + 1]) args.flags.provider = argv[++i];
@@ -4966,6 +5625,7 @@ function parseArgs(argv) {
     else if (value === "--set-quick-mode") args.flags.setQuickMode = true;
     else if (value === "--set-batch-mode") args.flags.setBatchMode = true;
     else if (value === "--prompt" && argv[i + 1]) args.prompts.push(argv[++i]);
+    else if (value === "--transparent") args.flags.transparent = true;
     else if (value === "--quality" && argv[i + 1]) args.flags.quality = argv[++i];
     else if (value === "--ratio" && argv[i + 1]) args.flags.ratio = argv[++i];
     else if (value === "--aspect" && argv[i + 1]) args.flags.aspect = argv[++i];
@@ -5033,11 +5693,19 @@ function parseArgs(argv) {
     else if (value === "--self-test-edit-responses") args.flags.selfTestEditResponses = true;
     else if (value === "--self-test-images-generate") args.flags.selfTestImagesGenerate = true;
     else if (value === "--self-test-images-edit") args.flags.selfTestImagesEdit = true;
+    else if (value === "--self-test-v030") args.flags.selfTestV030 = true;
     else if (value === "--self-test-route-fallback") args.flags.selfTestRouteFallback = true;
     else if (value === "--self-test-workflow") args.flags.selfTestWorkflow = true;
     else if (value === "--apimart-roundtrip-test") args.flags.apimartRoundtripTest = true;
     else if (value === "--fhl-multiref-diagnostic") args.flags.fhlMultirefDiagnostic = true;
     else if (value === "--fhl-4k-ratio-stress-test") args.flags.fhl4kRatioStressTest = true;
+    else if (value === "--fhl-model-matrix-test") args.flags.fhlModelMatrixTest = true;
+    else if (value === "--fhl-transparent-alpha-test") args.flags.fhlTransparentAlphaTest = true;
+    else if (value === "--inspect-png-alpha" && argv[i + 1]) args.flags.inspectPngAlpha = argv[++i];
+    else if (value === "--matrix-quality" && argv[i + 1]) args.flags.matrixQuality = argv[++i];
+    else if (value === "--matrix-model" && argv[i + 1]) args.flags.matrixModel = argv[++i];
+    else if (value === "--matrix-concurrency" && argv[i + 1]) args.flags.matrixConcurrency = Number.parseInt(argv[++i], 10);
+    else if (value === "--matrix-slots-per-worker" && argv[i + 1]) args.flags.matrixSlotsPerWorker = Number.parseInt(argv[++i], 10);
     else if (value === "--diagnostic-suite" && argv[i + 1]) args.flags.diagnosticSuite = argv[++i];
     else if (value === "--field-mode" && argv[i + 1]) args.flags.fieldMode = argv[++i];
     else if (value === "--field-modes" && argv[i + 1]) args.flags.fieldModes = argv[++i];
@@ -5071,6 +5739,8 @@ function printUsage(options = {}) {
 
 CONFIG
   --get-config
+  --list-image-models                    fetch enabled FHL workers and list image-related models
+  --set-image-model <model>              validate and persist the fixed FHL image model
   --list-workers
   --set-key <key>                         save/update the default FHL worker
   --add-worker-key <key> [--worker-name <name>]
@@ -5083,6 +5753,7 @@ CONFIG
 
 GENERATE
   --prompt "..." [--ratio R|--aspect R] [--quality 2K|4K] [--count 1..${MAX_GENERATION_COUNT}] [--resize]
+  --prompt "..." --transparent       native RGBA PNG on Flare/Sunburst; gpt-image-2 uses green-screen processing
   --prompt "..." --repeat 1..${MAX_REPEAT} [--concurrency 1..${MAX_CONCURRENCY}] [--adaptive|--no-adaptive]
   --batch prompts.json [--ratio R|--aspect R] [--quality 2K|4K] [--concurrency N] [--resize]
   --batch-inline "prompt 1" "prompt 2" ... [--ratio R|--aspect R] [--quality 2K|4K] [--concurrency N] [--resize]
@@ -5119,6 +5790,7 @@ TOOLS
   --self-test-workers
   --self-test-images-generate
   --self-test-images-edit
+  --self-test-v030
   --self-test-workflow
 
 DEFAULTS
@@ -5172,6 +5844,9 @@ INTERNAL DIAGNOSTICS
   --apimart-roundtrip-test [--apimart-resolution 1k|2k|4k]
   --apimart-test-resolution 1k|2k|4k remains as a compatibility alias for diagnostics only
   --fhl-4k-ratio-stress-test --prompt "..." [--concurrency 1..${MAX_CONCURRENCY}] [--dry-run] [--output-dir dir]
+  --fhl-model-matrix-test --matrix-model MODEL --matrix-quality 2K|4K --prompt "..." [--matrix-concurrency 1..${MAX_CONCURRENCY}] [--matrix-slots-per-worker N] [--output-dir dir] [--dry-run]
+  --fhl-transparent-alpha-test --matrix-model MODEL --prompt "..." [--quality 2K|4K] [--ratio R] [--output-dir dir]
+  --inspect-png-alpha path.png
   --fhl-multiref-diagnostic --prompt "..." --image a.png --image b.png [...]
     [--diagnostic-suite fields|upload|concurrency]
     [--field-mode mixed|repeat-image|array]
@@ -5254,6 +5929,9 @@ function printRouteSummary(result) {
 async function main() {
   const { prompts, flags } = parseArgs(process.argv.slice(2));
   const config = loadConfig();
+  IMAGE_MODEL = normalizeImageModel(config.imageModel) || DEFAULT_IMAGE_MODEL;
+  const matrixModel = normalizeImageModel(flags.matrixModel);
+  if (matrixModel) IMAGE_MODEL = matrixModel;
   if (flags.doctor) {
     const doctor = runGreenProcessor("doctor", []);
     console.log(JSON.stringify({ ok: doctor.ok, node: process.execPath, processor: doctor }, null, 2));
@@ -5293,6 +5971,67 @@ async function main() {
 
   if (flags.getConfig) {
     console.log(JSON.stringify(buildConfigSummary(config, { internal: flags.internal === true }), null, 2));
+    return;
+  }
+
+  if (flags.listImageModels || flags.setImageModel) {
+    const catalog = await fetchFhlImageModelCatalog(config);
+    persistImageModelCatalog(config, catalog);
+    saveConfig(config);
+    if (flags.listImageModels) {
+      console.log(JSON.stringify(catalog, null, 2));
+      if (catalog.successfulWorkerCount === 0) process.exitCode = 1;
+      return;
+    }
+    const requestedModel = normalizeImageModel(flags.setImageModel);
+    if (!requestedModel) {
+      console.error("ERROR: --set-image-model requires a valid model name.");
+      process.exitCode = 1;
+      return;
+    }
+    if (!catalog.imageModels.includes(requestedModel)) {
+      console.error(JSON.stringify({
+        ok: false,
+        error: `Model is not present in the image model catalog: ${requestedModel}`,
+        imageModels: catalog.imageModels,
+      }, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    config.imageModel = requestedModel;
+    config.imageModelSelectionRequired = false;
+    persistImageModelCatalog(config, catalog);
+    saveConfig(config);
+    IMAGE_MODEL = requestedModel;
+    console.log(JSON.stringify({
+      ok: true,
+      imageModel: requestedModel,
+      description: imageModelDescription(requestedModel),
+      source: "fhl-model-catalog",
+    }, null, 2));
+    console.log(`模型已固定到插件全局设置：${requestedModel}`);
+    return;
+  }
+
+  if (flags.fhlModelMatrixTest) {
+    process.exitCode = await runModelMatrixTest(config, flags, prompts);
+    return;
+  }
+
+  if (flags.fhlTransparentAlphaTest) {
+    process.exitCode = await runTransparentAlphaTest(config, flags, prompts);
+    return;
+  }
+
+  if (flags.inspectPngAlpha) {
+    if (!existsSync(flags.inspectPngAlpha)) {
+      console.error(`ERROR: PNG does not exist: ${flags.inspectPngAlpha}`);
+      process.exitCode = 1;
+      return;
+    }
+    const info = readPngAlphaInfo(readFileSync(flags.inspectPngAlpha));
+    console.log(JSON.stringify({ path: flags.inspectPngAlpha, ...info }, null, 2));
+    process.exitCode = info.validPng ? 0 : 1;
     return;
   }
 
@@ -5340,6 +6079,7 @@ async function main() {
     }
     if (fhlWorkers.length === 0) {
       config.workers = [...workers, createWorkerRecord(flags.setKey, DEFAULT_WORKER_NAME, workers, PROVIDER_FHL)];
+      config.imageModelSelectionRequired = true;
     } else {
       config.workers = config.workers.map((worker) => (worker.id === fhlWorkers[0].id
         ? { ...worker, apiKey: String(flags.setKey).trim() }
@@ -5348,6 +6088,11 @@ async function main() {
     saveConfig(config);
     const savedWorker = getConfiguredWorkers(config).find((worker) => workerProvider(worker) === PROVIDER_FHL);
     console.log(`FHL API worker saved: ${previewKey(flags.setKey)} (${savedWorker?.name || DEFAULT_WORKER_NAME})`);
+    const catalogResult = await refreshAndReportImageModelCatalog(config, {
+      apiConfigured: true,
+      requireSelection: config.imageModelSelectionRequired === true,
+    });
+    if (!catalogResult.ok) process.exitCode = 1;
     return;
   }
 
@@ -5373,6 +6118,7 @@ async function main() {
 
   if (flags.addWorkerKey) {
     const workers = getConfiguredWorkers(config);
+    const hadFhlWorker = workers.some((worker) => workerProvider(worker) === PROVIDER_FHL);
     if (workers.length >= MAX_WORKERS) {
       console.error(`ERROR: Worker pool supports up to ${MAX_WORKERS} API workers. Remove or disable an existing worker before adding another one.`);
       process.exit(1);
@@ -5384,8 +6130,14 @@ async function main() {
     }
     const worker = createWorkerRecord(flags.addWorkerKey, flags.workerName, workers, PROVIDER_FHL);
     config.workers = [...workers, worker];
+    if (!hadFhlWorker) config.imageModelSelectionRequired = true;
     saveConfig(config);
     console.log(`Worker added: ${worker.name} [${worker.id}] provider=${worker.provider} key=${previewKey(worker.apiKey)}`);
+    const catalogResult = await refreshAndReportImageModelCatalog(config, {
+      apiConfigured: !hadFhlWorker,
+      requireSelection: config.imageModelSelectionRequired === true,
+    });
+    if (!catalogResult.ok) process.exitCode = 1;
     return;
   }
 
@@ -5540,6 +6292,11 @@ async function main() {
     return;
   }
 
+  if (flags.selfTestV030) {
+    process.exitCode = runV030SelfTest();
+    return;
+  }
+
   if (flags.selfTestRouteFallback) {
     process.exitCode = await runRouteFallbackSelfTest();
     return;
@@ -5617,6 +6374,99 @@ async function main() {
       : "Run --set-key <key> or --add-worker-key <key> first.";
     console.error(`ERROR: No enabled ${providerText} API worker is configured. ${setupHint}`);
     process.exit(1);
+  }
+
+  if (providerForRun === PROVIDER_FHL && config.imageModelSelectionRequired === true) {
+    console.error("ERROR: API 已配置，但尚未选择图像模型。请先在聊天中选择并固定一个模型。");
+    const cachedModels = Array.isArray(config.imageModelCatalog?.imageModels) ? config.imageModelCatalog.imageModels : [];
+    if (cachedModels.length > 0) {
+      console.error(formatImageModelCatalogChinese({ imageModels: cachedModels, currentModel: IMAGE_MODEL }, { requireSelection: true }));
+    } else {
+      console.error("运行 --list-image-models 查看当前可用模型，再使用 --set-image-model <MODEL_ID> 固定全局模型。");
+    }
+    process.exitCode = 2;
+    return;
+  }
+
+  if (flags.transparent && providerForRun !== PROVIDER_FHL) {
+    console.error("ERROR: --transparent 只适用于 FHL 图像模型。");
+    process.exitCode = 1;
+    return;
+  }
+  if (flags.transparent && !isNativeTransparentModel() && !isLegacyGreenScreenModel()) {
+    console.error(`ERROR: 当前模型 ${IMAGE_MODEL} 未验证透明图层能力。请切换到 gpt-image-2.5-flare、gpt-image-2.5-sunburst 或 gpt-image-2。`);
+    process.exitCode = 1;
+    return;
+  }
+  if (flags.transparent && isLegacyGreenScreenModel()) {
+    if (flags.edit) {
+      console.error("ERROR: gpt-image-2 的透明图层规则只支持文生图绿幕处理；透明图生图请切换到 Flare 或 Sunburst。");
+      process.exitCode = 1;
+      return;
+    }
+    let transparentPrompts = [];
+    if (flags.batchFile) {
+      try {
+        const parsed = JSON.parse(readFileSync(flags.batchFile, "utf8"));
+        const items = Array.isArray(parsed) ? parsed : parsed?.prompts;
+        if (Array.isArray(items)) transparentPrompts = items.map(String);
+      } catch (error) {
+        console.error(`ERROR: Cannot read batch file: ${error.message}`);
+        process.exitCode = 1;
+        return;
+      }
+    } else if (flags.batchInline) {
+      transparentPrompts = prompts.map(String);
+    } else if (prompts.length > 0) {
+      const count = flags.repeat != null
+        ? clampInteger(flags.repeat, 1, MAX_REPEAT, DEFAULTS.count)
+        : clampInteger(flags.count ?? config.quickMode?.count, 1, MAX_GENERATION_COUNT, DEFAULTS.count);
+      transparentPrompts = Array(count).fill(prompts[0]);
+    }
+    if (transparentPrompts.length === 0 || transparentPrompts.length > MAX_BATCH_PROMPTS) {
+      console.error(`ERROR: gpt-image-2 transparent green-screen routing requires 1..${MAX_BATCH_PROMPTS} prompts.`);
+      process.exitCode = 1;
+      return;
+    }
+    const aspect = flags.aspect ?? flags.ratio ?? config.quickMode?.ratio ?? "1:1";
+    const { size } = resolveGenerationParams({ ...flags, aspect }, config.quickMode, { provider: providerForRun, operation: "generate" });
+    const transparentOutputRoot = flags.outputDir || join(homedir(), "Pictures", "fhl-image-gen", `transparent-green-screen_${timestamp()}`);
+    console.log("当前固定模型为 gpt-image-2；透明请求将自动使用 v2.0 绿幕生成和本地抠绿规则。");
+    if (transparentPrompts.length === 1) {
+      const result = await runGreenScreenGenerate(configuredWorkers, transparentPrompts[0], size, transparentOutputRoot, {
+        adaptive: flags.adaptive !== false,
+        fhlApiMode: effectiveFhlApiMode,
+        dryRun: !!flags.dryRun,
+        greenThreshold: flags.greenThreshold,
+        spillThreshold: flags.spillThreshold,
+        edgeFeather: flags.edgeFeather,
+        backgroundColor: flags.backgroundColor,
+      });
+      if (!result.ok) {
+        console.error(`Green-screen failed: ${result.error || "processing failed"}`);
+        process.exitCode = 1;
+      } else if (!result.dryRun) {
+        printGreenSummary(result.processor, result.outputRoot);
+      }
+      return;
+    }
+    const result = await runGreenScreenBatch(configuredWorkers, transparentPrompts.map((prompt) => ({ prompt })), size, transparentOutputRoot, {
+      adaptive: flags.adaptive !== false,
+      concurrency: clampInteger(flags.concurrency ?? config.batchMode?.concurrency, 1, MAX_CONCURRENCY, DEFAULTS.concurrency),
+      fhlApiMode: effectiveFhlApiMode,
+      dryRun: !!flags.dryRun,
+      greenThreshold: flags.greenThreshold,
+      spillThreshold: flags.spillThreshold,
+      edgeFeather: flags.edgeFeather,
+      backgroundColor: flags.backgroundColor,
+    });
+    printGreenSummary(result, result.outputRoot || transparentOutputRoot);
+    process.exitCode = result.ok ? 0 : 1;
+    return;
+  }
+
+  if (flags.transparent && isNativeTransparentModel()) {
+    console.log(`当前固定模型为 ${IMAGE_MODEL}；透明请求将使用 FHL Images API 原生透明 PNG，并验证真实 Alpha 通道。`);
   }
 
   if (flags.greenScreen) {
@@ -5784,17 +6634,20 @@ async function main() {
       process.exit(1);
     }
     const { size } = resolveGenerationParams(flags, config.quickMode, { provider: providerForRun, operation: "edit", apimartResolution: requestedApimartResolution });
+    const editPrompt = flags.transparent ? buildTransparentPrompt(prompts[0]) : prompts[0];
+    const transparentOptions = flags.transparent ? { background: "transparent", requireAlpha: true } : {};
     if (images.length > 1 && flags.batchEdit) {
       if (explicitNonResponsesApiMode(flags, apiMode)) {
         console.error("ERROR: --api-mode is not exposed for batch edit; FHL batch edit uses Images API.");
         process.exit(1);
       }
       const concurrency = clampInteger(flags.concurrency ?? config.batchMode?.concurrency, 1, MAX_CONCURRENCY, DEFAULTS.concurrency);
-      process.exitCode = await runBatchEdit(configuredWorkers, images, prompts[0], size, concurrency, outputDir, {
+      process.exitCode = await runBatchEdit(configuredWorkers, images, editPrompt, size, concurrency, outputDir, {
         adaptive: flags.adaptive !== false,
         fhlApiMode: effectiveFhlApiMode,
         apimartResolution: requestedApimartResolution,
         resize: flags.resize === true,
+        ...transparentOptions,
       });
       return;
     }
@@ -5806,19 +6659,21 @@ async function main() {
     }
     const concurrency = clampInteger(flags.concurrency ?? config.batchMode?.concurrency ?? count, 1, MAX_CONCURRENCY, DEFAULTS.concurrency);
     const result = isSingleImagesApiEligible
-      ? await runSingleEdit(configuredWorkers, images[0], prompts[0], size, outputDir, {
+      ? await runSingleEdit(configuredWorkers, images[0], editPrompt, size, outputDir, {
         adaptive: flags.adaptive !== false,
         resize: flags.resize === true,
         fhlApiMode: requestedFhlApiMode || null,
         apimartResolution: requestedApimartResolution,
         apiMode: apiMode || "images",
+        ...transparentOptions,
       })
-      : await editImage(configuredWorkers, images, prompts[0], size, outputDir, count, false, {
+      : await editImage(configuredWorkers, images, editPrompt, size, outputDir, count, false, {
         adaptive: flags.adaptive !== false,
         concurrency,
         fhlApiMode: effectiveFhlApiMode,
         apimartResolution: requestedApimartResolution,
         resize: flags.resize === true,
+        ...transparentOptions,
       });
     if (!result.ok) {
       if (result.results?.length > 0) {
@@ -5842,6 +6697,7 @@ async function main() {
       console.log(`Path: ${result.path}`);
       console.log(`Size: ${formatImageResult(result)}`);
       console.log(`Worker: ${result.workerLabel}`);
+      if (result.alphaInfo) console.log(`Alpha: real transparency (${result.alphaInfo.transparentPixels} transparent pixels, ${result.alphaInfo.visiblePixels} visible pixels)`);
       printRouteSummary(result);
     }
     console.log(`Source: ${result.sourceName}`);
@@ -5871,11 +6727,14 @@ async function main() {
       process.exit(1);
     }
     const concurrency = clampInteger(flags.concurrency ?? config.batchMode?.concurrency, 1, MAX_CONCURRENCY, DEFAULTS.concurrency);
-    process.exit(await runBatch(configuredWorkers, batchPrompts.map(String), size, concurrency, outputDir, {
+    const effectiveBatchPrompts = batchPrompts.map((item) => flags.transparent ? buildTransparentPrompt(item) : String(item));
+    process.exit(await runBatch(configuredWorkers, effectiveBatchPrompts, size, concurrency, outputDir, {
       adaptive: flags.adaptive !== false,
       fhlApiMode: effectiveFhlApiMode,
       apimartResolution: requestedApimartResolution,
       resize: flags.resize === true,
+      background: flags.transparent ? "transparent" : null,
+      requireAlpha: flags.transparent === true,
     }));
   }
 
@@ -5889,15 +6748,18 @@ async function main() {
       process.exit(1);
     }
     const concurrency = clampInteger(flags.concurrency ?? config.batchMode?.concurrency, 1, MAX_CONCURRENCY, DEFAULTS.concurrency);
-    process.exit(await runBatch(configuredWorkers, prompts, size, concurrency, outputDir, {
+    const effectiveBatchPrompts = prompts.map((item) => flags.transparent ? buildTransparentPrompt(item) : item);
+    process.exit(await runBatch(configuredWorkers, effectiveBatchPrompts, size, concurrency, outputDir, {
       adaptive: flags.adaptive !== false,
       fhlApiMode: effectiveFhlApiMode,
       apimartResolution: requestedApimartResolution,
       resize: flags.resize === true,
+      background: flags.transparent ? "transparent" : null,
+      requireAlpha: flags.transparent === true,
     }));
   }
 
-  const prompt = prompts[0];
+  const prompt = flags.transparent ? buildTransparentPrompt(prompts[0]) : prompts[0];
   const total = flags.repeat != null
     ? clampInteger(flags.repeat, 1, MAX_REPEAT, DEFAULTS.count)
     : clampInteger(flags.count ?? config.quickMode?.count, 1, MAX_GENERATION_COUNT, DEFAULTS.count);
@@ -5913,6 +6775,8 @@ async function main() {
       apimartResolution: requestedApimartResolution,
       isVariation: true,
       resize: flags.resize === true,
+      background: flags.transparent ? "transparent" : null,
+      requireAlpha: flags.transparent === true,
     }));
   }
 
@@ -5922,6 +6786,8 @@ async function main() {
     fhlApiMode: requestedFhlApiMode || null,
     apimartResolution: requestedApimartResolution,
     apiMode: apiMode || "images",
+    background: flags.transparent ? "transparent" : null,
+    requireAlpha: flags.transparent === true,
   });
   if (!result.ok) {
     console.error(`Generation failed: ${result.error}`);
@@ -5934,6 +6800,7 @@ async function main() {
   console.log(`Path: ${result.path}`);
   console.log(`Size: ${formatImageResult(result)}`);
   console.log(`Worker: ${result.workerLabel}`);
+  if (result.alphaInfo) console.log(`Alpha: real transparency (${result.alphaInfo.transparentPixels} transparent pixels, ${result.alphaInfo.visiblePixels} visible pixels)`);
   printRouteSummary(result);
   console.log(`Time: ${(result.elapsed / 1000).toFixed(1)}s`);
   if (result.report) printWorkerStats(result.report);

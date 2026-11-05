@@ -7,7 +7,7 @@ description: "Generate or edit images using the FHL Image Gen plugin, or refresh
 
 Use this skill to generate or edit raster images through FHL. For ordinary user setup and usage, present FHL as the only supported provider.
 
-Current `v0.2.2` routing rule:
+Current `v0.3.0` routing rule:
 
 - FHL public generation and edit routes use Images API
 - Do not switch FHL tasks to Responses
@@ -15,8 +15,32 @@ Current `v0.2.2` routing rule:
 - If Images API fails, retry Images API, lower concurrency, or rerun later
 - Responses code can remain in the script for internal diagnostics, but it is not user-facing behavior
 - `--legacy-edit` and `--edit-api images` remain invalid legacy entry points
-- Green-screen transparency is produced locally; do not claim that FHL itself returns reliable alpha.
+- Transparent requests are model-aware: Flare and Sunburst use native transparent PNG parameters and verify real alpha pixels; `gpt-image-2` uses the local green-screen processor.
 - Multi-reference Images API edits upload every reference with the repeated `image` multipart field. Do not use mixed `image` and `image[]` fields for production requests.
+
+## Image model selection
+
+The plugin keeps one fixed FHL image model in the local configuration. It does not silently switch models during generation.
+
+After the first FHL API key is saved, the script automatically refreshes the model catalog and sets `imageModelSelectionRequired=true`. Present the returned models in Chinese using these descriptions:
+
+- `gpt-image-2.5-flare`: speed-first; recommend for batch generation and high throughput; supports native transparent PNG.
+- `gpt-image-2.5-sunburst`: high precision; recommend for detailed generation and fine editing; supports native transparent PNG.
+- `gpt-image-2`: preserves the v2.0 workflow and uses the plugin's green-screen extraction for transparency.
+
+If `--get-config` reports `imageModelSelectionRequired=true`, run:
+
+```powershell
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --list-image-models
+```
+
+Show the returned `imageModels` list and ask the user to choose one. Do not run ordinary image tasks until the choice is saved. After the user chooses one, validate and save it:
+
+```powershell
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --set-image-model "<MODEL_ID>"
+```
+
+Map natural requests such as "切换到 Flare", "切换到 Sunburst", and "切回 2.0" to the exact IDs above. Later model changes must be explicitly requested in the conversation and update the same global setting. A model appearing in `/v1/models` is a discovery result, not proof that generation succeeds; if validation fails, report it and keep the last fixed model.
 
 ## Plugin Update
 
@@ -55,6 +79,11 @@ The output is JSON with masked worker key previews. Never display a full API key
 ```bash
 node "$HOME/plugins/fhl-image-gen/scripts/generate.mjs" --set-key "<USER_KEY>"
 ```
+
+The command prints `API 已配置成功。`, automatically retrieves the image model catalog, and requests a global model choice. Never select a model on behalf of a new user.
+
+- If `imageModelSelectionRequired` is `true`, complete the model selection flow above before generating.
+- If it is `false`, use the existing global `imageModel` without asking again.
 
 - If the user wants multiple independent FHL workers, add more keys with:
 
@@ -134,9 +163,9 @@ Use the tested aspect matrix instead of guessing:
 - FHL 4K request examples: `1:1=2880x2880`, `16:9=3840x2160`, `9:16=2160x3840`
 - Recorded real tests for future expansion:
   - `1K` generate/edit: all 15 ratios above are stable
-  - `4K` generate/edit stable: `1:1`, `3:2`, `2:3`, `16:9`, `9:16`, `2:1`, `1:2`, `3:1`, `1:3`, `7:4`, `4:7`
-  - Latest `4K` failures: `4:3`, `3:4`, `5:4`, `4:5`
-  - `2026-07-14` FHL Images 4K text-to-image 10-worker stress test: the 11 stable ratios above returned exact requested dimensions; the 4 failure ratios returned `502` after retries
+  - `2026-11-05` Flare/Sunburst 4K text-to-image: all 15 ratios returned HTTP 200 and readable PNG files
+  - `4:3`, `3:4`, `5:4`, and `4:5` may be provider-normalized to a different pixel size while preserving the requested aspect ratio
+  - 4K image editing retains the prior 11-ratio whitelist until the edit endpoint is tested separately
 
 Aliases are `square=1:1`, `landscape=4:3`, and `portrait=3:4`.
 
@@ -153,7 +182,20 @@ node "$HOME/plugins/fhl-image-gen/scripts/generate.mjs" --prompt "涓€鍙�
 
 ## Green Screen and Transparent PNG
 
-Run `--doctor` before green-screen work to verify the Codex Python runtime, Pillow, and NumPy:
+When the user explicitly asks for a transparent PNG, transparent layer, alpha background, or an isolated subject with no background, add `--transparent`. Do not use it for ordinary generation.
+
+```powershell
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --prompt "<PROMPT>" --transparent --aspect 1:1
+```
+
+Routing is determined by the globally fixed model:
+
+- `gpt-image-2.5-flare` and `gpt-image-2.5-sunburst`: send `background=transparent`, `output_format=png`, and `response_format=b64_json`. The command must verify that the saved PNG has an alpha channel plus transparent and visible pixels. Treat RGB output, an opaque alpha channel, or a drawn checkerboard as failure.
+- `gpt-image-2`: the same `--transparent` command automatically generates a green-screen source and runs the local edge-connected green removal processor. Tell the user this is the v2.0 compatibility rule.
+
+For native transparent edits, Flare and Sunburst accept `--transparent` with `--edit`. `gpt-image-2` transparent edit is not supported; ask the user to switch globally to Flare or Sunburst.
+
+For green-screen work, run `--doctor` to verify the Codex Python runtime, Pillow, and NumPy:
 
 ```powershell
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --doctor
@@ -168,7 +210,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --split-green-grid --ima
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --green-screen-batch --batch "tasks.json" --output-dir "C:\output"
 ```
 
-The processor keeps closed green details inside the subject, writes RGBA PNG files, previews, manifests, quality reports, retry reports, and SHA-256 values. Missing local dependencies fail this workflow clearly and never delete the raw source.
+The processor keeps closed green details inside the subject, writes RGBA PNG files, previews, manifests, quality reports, retry reports, and SHA-256 values. Missing local dependencies fail this workflow clearly and never delete the raw source. Native Flare/Sunburst output does not run through this processor.
 
 For every successful `--green-screen` or `--green-screen-batch` task, show both the saved raw green source (`raw_green/source.png`) and the processed transparent PNG in the Codex conversation. For grid tasks, show the raw source and a small sample of processed outputs/contact sheet.
 
@@ -321,7 +363,9 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --nail-stress-test --per
 
 - Text-to-image default: `POST https://www.fhl.mom/v1/images/generations`
 - Image edit default: `POST https://www.fhl.mom/v1/images/edits`
-- Image generation tool model: `gpt-image-2`
+- Image generation model: one globally fixed FHL model selected from `/v1/models`; no per-request model override
+- Model-selection gate: first-time API setup must persist a user choice before ordinary generation; existing v0.2.x configurations migrate to `gpt-image-2`
+- Transparent generation: Flare/Sunburst use native PNG alpha and validate pixels; `gpt-image-2` uses the green-screen processor
 - Request size policy: default to the 2K public preset matrix; use `--quality 4K` only for explicit 4K user requests; do not request arbitrary `--size`
 - Internal backup size policy: default `1k` for cost control; treat higher backup resolutions as explicit internal-only behavior
 - Saved-file policy: keep the raw upstream PNG as the primary output file; any resize must be a separate derived copy, never an in-place overwrite
@@ -345,6 +389,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --resolve-size --aspect 
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --resolve-size --quality 4K --aspect 9:16
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --self-test-adaptive
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --self-test-workflow
+node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --self-test-v030
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --fixed-ref "<人物参考图.png>" --item-dir "<产品图目录>" --preset nail-tryon --limit 10 --concurrency 10 --aspect 9:16 --dry-run
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --nail-stress-test --persona "<人物参考图.png>" --product-dir "<产品图目录>" --limit 100 --concurrency 10 --dry-run
 ```
