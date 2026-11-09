@@ -1,8 +1,8 @@
 # FHL Codex Plugins
 
-## v0.3.0 预发布说明
+## v0.3.1 小版本更新说明
 
-v0.3.0 延续 v0.2.2 的 FHL Images API 主链路和原有安装、更新、普通生图方式。新增自动模型发现、全局模型固定和按模型分流的透明 PNG 工作流。
+v0.3.1 延续 v0.3.0 的 FHL Images API 主链路和原有安装、更新、普通生图方式。模型目录现在以 provider 的 `/v1/models` 返回结果为准，所有筛选出的图像模型都可以手动选择并固定到全局配置。
 
 当前规则固定为：
 
@@ -25,11 +25,11 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --edit --image "C:\path\
 
 给 Codex 用的 FHL 插件 marketplace。
 
-当前提供插件：`fhl-image-gen`（v0.3.0 预发布版）
+当前提供插件：`fhl-image-gen`（v0.3.1）
 
 ## 固定图像模型
 
-首次配置 API 后，v0.3.0 会自动调用 FHL `/v1/models`，筛选名称中包含 image、dall 或 imagen 的模型，并在 Codex 对话中给出中文说明。新用户必须选择一个模型后才能开始普通生图；选择结果写入本机全局配置，后续任务不会静默切换。已有 v0.2.2 配置自动保留 `gpt-image-2`，不打断原有使用方式。
+首次配置 API 后，v0.3.1 会自动调用 FHL `/v1/models`，筛选名称中包含 image、dall 或 imagen 的模型，并在 Codex 对话中给出中文说明。所有筛选出的图像模型都可手动选择；未知模型会标记为“能力以实际请求结果为准”。新用户必须选择一个模型后才能开始普通生图；选择结果写入本机全局配置，后续任务不会静默切换。已有 v0.2.2 配置自动保留 `gpt-image-2`，不打断原有使用方式。
 
 | 模型 | 定位 | 透明图层 |
 | --- | --- | --- |
@@ -37,18 +37,20 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --edit --image "C:\path\
 | `gpt-image-2.5-sunburst` | 高精度，适合精细编辑和复杂细节 | 原生透明 PNG |
 | `gpt-image-2` | 延续 v2.0 使用方式，适合需要旧版稳定行为的任务 | 插件内置绿幕抠图 |
 
+供应商新返回的 `gpt-image-2.6-flare`、Gemini、Sora 或其他图像模型也会进入可选列表；它们的透明、尺寸、编辑和输出格式能力必须以实际请求结果为准，不会套用已验证能力声明。`gpt-image-2.6-sunburst` 已在当前 FHL 账户实测返回真实 RGBA PNG，可使用原生透明流程。
+
 ```powershell
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --list-image-models
 node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --set-image-model "gpt-image-2.5-flare"
 ```
 
-模型列表只代表服务商声明可见。模型选择会再次校验目录；若目标模型不存在，插件保留原固定模型。后续可以直接在聊天中说“切换到 Flare”“切换到 Sunburst”或“切回 2.0”，Codex 会更新全局固定模型。
+模型列表只代表服务商声明可见。模型选择会再次校验目录；若目标模型不存在，插件保留原固定模型。后续可以直接在聊天中说“切换到 Flare”“切换到 Sunburst”“切换到 2.6 Sunburst”或“切回 2.0”，Codex 会更新全局固定模型。
 
 ## 透明 PNG 工作流
 
-v0.3.0 的 `--transparent` 会按当前固定模型自动分流：
+v0.3.1 的 `--transparent` 会按当前固定模型自动分流：
 
-- Flare 和 Sunburst 直接发送 `background="transparent"`、`output_format="png"`、`response_format="b64_json"`，并检查原始 PNG 是否包含真实 Alpha、透明像素和可见主体像素。
+- 已验证的 Flare 和 Sunburst 模型直接发送 `background="transparent"`、`output_format="png"`、`response_format="b64_json"`，并检查原始 PNG 是否包含真实 Alpha、透明像素和可见主体像素。当前已验证 `gpt-image-2.5-flare`、`gpt-image-2.5-sunburst` 和 `gpt-image-2.6-sunburst`。
 - `gpt-image-2` 自动使用 v2.0 绿幕规则：先生成纯绿幕源图，再由插件内置的 Pillow + NumPy 处理器移除边缘连通绿幕。
 - 普通生图不会附加透明参数；绘制棋盘格、马赛克或没有透明像素的 PNG 不会被判定为透明成功。
 
@@ -527,7 +529,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --get-config
 - marketplace 展示名：`FHL Plugins`
 - 插件标识：`fhl-image-gen@fhl-plugins`
 - 插件目录：`./plugins/fhl-image-gen`
-- 当前版本：`0.3.0`
+- 当前版本：`0.3.1`
 
 如果你只想记住两条命令，就记这两行：
 

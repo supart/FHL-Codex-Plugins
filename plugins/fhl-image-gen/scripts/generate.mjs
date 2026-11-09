@@ -26,13 +26,22 @@ const IMAGE_MODEL_DESCRIPTIONS = {
     positioning: "高精度、适合精细编辑和复杂细节，支持原生透明 PNG",
     transparent: true,
   },
+  "gpt-image-2.6-flare": {
+    label: "Flare 2.6",
+    positioning: "服务商返回的 GPT Image 2.6 Flare，偏向快速迭代；能力以当前账户实测为准",
+    transparent: false,
+  },
+  "gpt-image-2.6-sunburst": {
+    label: "Sunburst 2.6",
+    positioning: "高精度、适合精细编辑和复杂细节；当前 FHL 账户已实测支持原生透明 PNG",
+    transparent: true,
+  },
   "gpt-image-2": {
     label: "GPT Image 2.0",
     positioning: "延续 v2.0 使用方式，兼容插件内置绿幕抠图流程",
     transparent: false,
   },
 };
-const PUBLIC_IMAGE_MODELS = new Set(Object.keys(IMAGE_MODEL_DESCRIPTIONS));
 const APIMART_API_ROOT = String(process.env.APIMART_BASE_URL || process.env.APIMART_API_ROOT || "https://api.apib.ai").replace(/\/+$/, "");
 const APIMART_GENERATIONS_URL = `${APIMART_API_ROOT}/v1/images/generations`;
 const APIMART_TASKS_URL = `${APIMART_API_ROOT}/v1/tasks`;
@@ -237,16 +246,18 @@ function imageModelDescription(model) {
   const exact = IMAGE_MODEL_DESCRIPTIONS[normalized];
   if (exact) return { model: normalized, ...exact };
   if (/flare/i.test(normalized)) {
-    return { model: normalized, label: "Flare", positioning: "服务商 Flare 系列，偏向速度和批量生成", transparent: true };
+    return { model: normalized, label: "Flare", positioning: "服务商 Flare 系列，偏向速度和批量生成；能力以实际请求结果为准", transparent: false };
   }
   if (/sunburst/i.test(normalized)) {
-    return { model: normalized, label: "Sunburst", positioning: "服务商 Sunburst 系列，偏向高精度和精细编辑；透明能力需以当前账户实测为准", transparent: true };
+    return { model: normalized, label: "Sunburst", positioning: "服务商 Sunburst 系列，偏向高精度和精细编辑；能力以实际请求结果为准", transparent: false };
   }
   return { model: normalized, label: normalized, positioning: "服务商返回的图像模型，具体能力以实际请求结果为准", transparent: false };
 }
 
 function isNativeTransparentModel(model = IMAGE_MODEL) {
-  return model === "gpt-image-2.5-flare" || model === "gpt-image-2.5-sunburst";
+  return model === "gpt-image-2.5-flare"
+    || model === "gpt-image-2.5-sunburst"
+    || model === "gpt-image-2.6-sunburst";
 }
 
 function isLegacyGreenScreenModel(model = IMAGE_MODEL) {
@@ -1079,7 +1090,10 @@ async function fetchFhlImageModelCatalog(config) {
     }
   }
   const discoveredImageModels = [...new Set(results.flatMap((result) => result.imageModels || []))].sort((left, right) => left.localeCompare(right));
-  const imageModels = discoveredImageModels.filter((model) => PUBLIC_IMAGE_MODELS.has(model));
+  // The provider catalog is the source of truth for selectable image models.
+  // Known models still receive curated descriptions; unknown image models stay selectable
+  // with the generic capability warning returned by imageModelDescription().
+  const imageModels = discoveredImageModels;
   return {
     endpoint: MODELS_URL,
     currentModel: IMAGE_MODEL,
@@ -5344,7 +5358,7 @@ function runV030SelfTest() {
   }).config;
   const pending = normalizeConfigShape({ ...legacy, imageModelSelectionRequired: true }).config;
   const catalog = {
-    imageModels: ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"],
+    imageModels: ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst", "vendor-image-model"],
     currentModel: "gpt-image-2",
   };
   const guide = formatImageModelCatalogChinese(catalog, { apiConfigured: true, requireSelection: true });
@@ -5360,9 +5374,12 @@ function runV030SelfTest() {
     modelDescriptions: guide.includes("Flare")
       && guide.includes("Sunburst")
       && guide.includes("绿幕抠图")
+      && guide.includes("gpt-image-2.6-sunburst")
+      && guide.includes("能力以实际请求结果为准")
       && guide.includes("API 已配置成功"),
     nativeTransparentModels: isNativeTransparentModel("gpt-image-2.5-flare")
       && isNativeTransparentModel("gpt-image-2.5-sunburst")
+      && isNativeTransparentModel("gpt-image-2.6-sunburst")
       && !isNativeTransparentModel("gpt-image-2"),
   };
   const ok = Object.values(checks).every(Boolean);

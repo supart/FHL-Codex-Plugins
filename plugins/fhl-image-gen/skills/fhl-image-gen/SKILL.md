@@ -7,7 +7,7 @@ description: "Generate or edit images using the FHL Image Gen plugin, or refresh
 
 Use this skill to generate or edit raster images through FHL. For ordinary user setup and usage, present FHL as the only supported provider.
 
-Current `v0.3.0` routing rule:
+Current `v0.3.1` routing rule:
 
 - FHL public generation and edit routes use Images API
 - Do not switch FHL tasks to Responses
@@ -15,8 +15,10 @@ Current `v0.3.0` routing rule:
 - If Images API fails, retry Images API, lower concurrency, or rerun later
 - Responses code can remain in the script for internal diagnostics, but it is not user-facing behavior
 - `--legacy-edit` and `--edit-api images` remain invalid legacy entry points
-- Transparent requests are model-aware: Flare and Sunburst use native transparent PNG parameters and verify real alpha pixels; `gpt-image-2` uses the local green-screen processor.
+- Transparent requests are model-aware: verified Flare and Sunburst models use native transparent PNG parameters and verify real alpha pixels; `gpt-image-2` uses the local green-screen processor.
 - Multi-reference Images API edits upload every reference with the repeated `image` multipart field. Do not use mixed `image` and `image[]` fields for production requests.
+
+All image models returned by the provider model catalog are selectable. Known models have curated descriptions; unknown image models must be shown with a warning that their capabilities require real request validation. Never claim that an unknown model supports native transparency, 4K, edits, GIF, or any other output only because it appears in `/v1/models`.
 
 ## Image model selection
 
@@ -26,6 +28,7 @@ After the first FHL API key is saved, the script automatically refreshes the mod
 
 - `gpt-image-2.5-flare`: speed-first; recommend for batch generation and high throughput; supports native transparent PNG.
 - `gpt-image-2.5-sunburst`: high precision; recommend for detailed generation and fine editing; supports native transparent PNG.
+- `gpt-image-2.6-sunburst`: high precision; current FHL account was verified to return native transparent PNG; use for detailed generation and fine editing.
 - `gpt-image-2`: preserves the v2.0 workflow and uses the plugin's green-screen extraction for transparency.
 
 If `--get-config` reports `imageModelSelectionRequired=true`, run:
@@ -190,7 +193,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --prompt "<PROMPT>" --tr
 
 Routing is determined by the globally fixed model:
 
-- `gpt-image-2.5-flare` and `gpt-image-2.5-sunburst`: send `background=transparent`, `output_format=png`, and `response_format=b64_json`. The command must verify that the saved PNG has an alpha channel plus transparent and visible pixels. Treat RGB output, an opaque alpha channel, or a drawn checkerboard as failure.
+- `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, and the verified `gpt-image-2.6-sunburst`: send `background=transparent`, `output_format=png`, and `response_format=b64_json`. The command must verify that the saved PNG has an alpha channel plus transparent and visible pixels. Treat RGB output, an opaque alpha channel, or a drawn checkerboard as failure.
 - `gpt-image-2`: the same `--transparent` command automatically generates a green-screen source and runs the local edge-connected green removal processor. Tell the user this is the v2.0 compatibility rule.
 
 For native transparent edits, Flare and Sunburst accept `--transparent` with `--edit`. `gpt-image-2` transparent edit is not supported; ask the user to switch globally to Flare or Sunburst.
@@ -365,7 +368,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --nail-stress-test --per
 - Image edit default: `POST https://www.fhl.mom/v1/images/edits`
 - Image generation model: one globally fixed FHL model selected from `/v1/models`; no per-request model override
 - Model-selection gate: first-time API setup must persist a user choice before ordinary generation; existing v0.2.x configurations migrate to `gpt-image-2`
-- Transparent generation: Flare/Sunburst use native PNG alpha and validate pixels; `gpt-image-2` uses the green-screen processor
+- Transparent generation: verified Flare/Sunburst models use native PNG alpha and validate pixels; `gpt-image-2` uses the green-screen processor
 - Request size policy: default to the 2K public preset matrix; use `--quality 4K` only for explicit 4K user requests; do not request arbitrary `--size`
 - Internal backup size policy: default `1k` for cost control; treat higher backup resolutions as explicit internal-only behavior
 - Saved-file policy: keep the raw upstream PNG as the primary output file; any resize must be a separate derived copy, never an in-place overwrite
