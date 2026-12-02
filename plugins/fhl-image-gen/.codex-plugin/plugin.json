@@ -1,6 +1,6 @@
 {
   "name": "fhl-image-gen",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "在 Codex 中通过 FHL Images API 生成和编辑图像，支持自动发现并全局固定图像模型、多参考图、最多 10 个独立 worker，以及原生或绿幕处理的真实透明 PNG。",
   "author": {
     "name": "FHL Local"
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "FHL Image Gen",
     "shortDescription": "使用 FHL Images API 生图、编辑和批量处理；自动选择全局模型，并按模型生成真实透明 PNG。",
-    "longDescription": "一个面向 Codex 的 FHL 生图插件。v0.3.1 自动检索并允许固定当前 provider 返回的全部图像模型，支持 GPT Image 2.5、GPT Image 2.6 及其他兼容图像模型；已验证的 Flare/Sunburst 使用原生透明 PNG（当前已验证 GPT Image 2.6 Sunburst），gpt-image-2 保留绿幕透明兼容流程。",
+    "longDescription": "一个面向 Codex 的 FHL 生图插件。v0.3.2 使用维护完成的新上游地址 https://www.007.team，自动检索并允许固定当前 provider 返回的全部图像模型，支持 GPT Image 2.5、GPT Image 2.6 及其他兼容图像模型；已验证的 Flare/Sunburst 使用原生透明 PNG，gpt-image-2 保留绿幕透明兼容流程。",
     "developerName": "FHL Local",
     "category": "Productivity",
     "capabilities": ["Write"],

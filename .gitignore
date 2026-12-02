@@ -4,6 +4,7 @@
 *.local
 *.key
 *.pem
+fhl-image-gen-config.json
 
 # Generated output and logs
 output/

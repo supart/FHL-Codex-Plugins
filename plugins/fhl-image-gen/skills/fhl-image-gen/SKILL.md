@@ -7,7 +7,7 @@ description: "Generate or edit images using the FHL Image Gen plugin, or refresh
 
 Use this skill to generate or edit raster images through FHL. For ordinary user setup and usage, present FHL as the only supported provider.
 
-Current `v0.3.1` routing rule:
+Current `v0.3.2` routing rule:
 
 - FHL public generation and edit routes use Images API
 - Do not switch FHL tasks to Responses
@@ -364,8 +364,10 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --nail-stress-test --per
 
 ## API Contract
 
-- Text-to-image default: `POST https://www.fhl.mom/v1/images/generations`
-- Image edit default: `POST https://www.fhl.mom/v1/images/edits`
+- FHL upstream base URL: `https://www.007.team`
+- Text-to-image default: `POST https://www.007.team/v1/images/generations`
+- Image edit default: `POST https://www.007.team/v1/images/edits`
+- Model catalog: `GET https://www.007.team/v1/models`
 - Image generation model: one globally fixed FHL model selected from `/v1/models`; no per-request model override
 - Model-selection gate: first-time API setup must persist a user choice before ordinary generation; existing v0.2.x configurations migrate to `gpt-image-2`
 - Transparent generation: verified Flare/Sunburst models use native PNG alpha and validate pixels; `gpt-image-2` uses the green-screen processor

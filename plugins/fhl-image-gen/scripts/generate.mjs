@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { inflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-const API_ROOT = "https://www.fhl.mom";
+const API_ROOT = "https://www.007.team";
 const RESPONSES_URL = `${API_ROOT}/v1/responses`;
 const IMAGES_GENERATIONS_URL = `${API_ROOT}/v1/images/generations`;
 const IMAGES_EDITS_URL = `${API_ROOT}/v1/images/edits`;
@@ -1108,6 +1108,8 @@ async function fetchFhlImageModelCatalog(config) {
 
 function persistImageModelCatalog(config, catalog) {
   if (!catalog || !Array.isArray(catalog.imageModels)) return;
+  // ponytail: preserve the last good catalog when every worker fails; clear it only after a successful provider response.
+  if (catalog.successfulWorkerCount === 0 && config.imageModelCatalog) return;
   config.imageModelCatalog = {
     fetchedAt: catalog.fetchedAt || new Date().toISOString(),
     imageModels: catalog.imageModels,

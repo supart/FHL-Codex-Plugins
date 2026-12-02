@@ -1,8 +1,12 @@
 # FHL Codex Plugins
 
-## v0.3.1 小版本更新说明
+## v0.3.2 小版本更新说明
 
-v0.3.1 延续 v0.3.0 的 FHL Images API 主链路和原有安装、更新、普通生图方式。模型目录现在以 provider 的 `/v1/models` 返回结果为准，所有筛选出的图像模型都可以手动选择并固定到全局配置。
+v0.3.2 延续 v0.3.1 的 FHL Images API 主链路和原有安装、更新、普通生图方式。上游维护已完成，插件现在统一通过 `https://www.007.team` 访问模型目录、文生图和图生图接口。模型目录仍以 provider 的 `/v1/models` 返回结果为准，所有筛选出的图像模型都可以手动选择并固定到全局配置。
+
+**已安装用户**：在 Codex 对话框发送 `帮我更新插件[https://github.com/supart/FHL-Codex-Plugins]`。发布包不附带任何 API Key；升级会沿用你本机配置的密钥、worker 和固定模型。
+
+**2026-12-02 实测**：新域名列出 7 个图像模型。Image 2、2.5 Flare/Sunburst、2.6 Flare/Sunburst 均生成了 2048×2048 PNG；Image 1 和 1.5 当时返回 503，提示没有可用的兼容账户。[查看测试范围与结果](docs/更新说明-v0.3.2.md)。
 
 当前规则固定为：
 
@@ -25,11 +29,11 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --edit --image "C:\path\
 
 给 Codex 用的 FHL 插件 marketplace。
 
-当前提供插件：`fhl-image-gen`（v0.3.1）
+当前提供插件：`fhl-image-gen`（v0.3.2）
 
 ## 固定图像模型
 
-首次配置 API 后，v0.3.1 会自动调用 FHL `/v1/models`，筛选名称中包含 image、dall 或 imagen 的模型，并在 Codex 对话中给出中文说明。所有筛选出的图像模型都可手动选择；未知模型会标记为“能力以实际请求结果为准”。新用户必须选择一个模型后才能开始普通生图；选择结果写入本机全局配置，后续任务不会静默切换。已有 v0.2.2 配置自动保留 `gpt-image-2`，不打断原有使用方式。
+首次配置 API 后，v0.3.2 会自动调用 `https://www.007.team/v1/models`，筛选名称中包含 image、dall 或 imagen 的模型，并在 Codex 对话中给出中文说明。所有筛选出的图像模型都可手动选择；未知模型会标记为“能力以实际请求结果为准”。新用户必须选择一个模型后才能开始普通生图；选择结果写入本机全局配置，后续任务不会静默切换。已有 v0.2.2 配置自动保留 `gpt-image-2`，不打断原有使用方式。
 
 | 模型 | 定位 | 透明图层 |
 | --- | --- | --- |
@@ -48,7 +52,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --set-image-model "gpt-i
 
 ## 透明 PNG 工作流
 
-v0.3.1 的 `--transparent` 会按当前固定模型自动分流：
+v0.3.2 的 `--transparent` 会按当前固定模型自动分流：
 
 - 已验证的 Flare 和 Sunburst 模型直接发送 `background="transparent"`、`output_format="png"`、`response_format="b64_json"`，并检查原始 PNG 是否包含真实 Alpha、透明像素和可见主体像素。当前已验证 `gpt-image-2.5-flare`、`gpt-image-2.5-sunburst` 和 `gpt-image-2.6-sunburst`。
 - `gpt-image-2` 自动使用 v2.0 绿幕规则：先生成纯绿幕源图，再由插件内置的 Pillow + NumPy 处理器移除边缘连通绿幕。
@@ -431,8 +435,9 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --workflow-batch-edit --
 
 当前真实行为如下：
 
-- 文生图默认走 `POST https://www.fhl.mom/v1/images/generations`
-- 图生图默认走 `POST https://www.fhl.mom/v1/images/edits`
+- FHL 上游请求根地址：`https://www.007.team`
+- 文生图默认走 `POST https://www.007.team/v1/images/generations`
+- 图生图默认走 `POST https://www.007.team/v1/images/edits`
 - Responses 代码仅保留为内部诊断参考，不作为用户可切换路线
 - 图像模型由用户从 `/v1/models` 返回结果中选择并固定到本机全局配置；不会在单次任务中静默切换
 - Flare 和 Sunburst 的 `--transparent` 使用原生透明参数并验证真实 Alpha；`gpt-image-2` 自动使用绿幕抠图规则
@@ -529,7 +534,7 @@ node "$HOME\plugins\fhl-image-gen\scripts\generate.mjs" --get-config
 - marketplace 展示名：`FHL Plugins`
 - 插件标识：`fhl-image-gen@fhl-plugins`
 - 插件目录：`./plugins/fhl-image-gen`
-- 当前版本：`0.3.1`
+- 当前版本：`0.3.2`
 
 如果你只想记住两条命令，就记这两行：
 
